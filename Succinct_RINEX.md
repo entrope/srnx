@@ -213,6 +213,8 @@ When adding the interval to the previous epoch's timestamp, minutes and
 seconds that are at least 60 MUST carry into the next higher unit,
 except at the end of the day (to allow for representing 23:59:60 plus
 any fraction as a leap second).
+An interval may carry more than one minute (or hour) at a time: for
+example, an interval of 300 seconds steps 00:00:00 to 00:05:00.
 A timestamp greater than or equal to 23:59:61 is illegal.
 The first epoch in each day MUST start a new span within the EPOC block.
 

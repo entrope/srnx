@@ -1058,11 +1058,11 @@ int srnx_get_epochs(
 )
 {
     uint64_t len, idx, n_epoch, date, time, max_time;
-    int64_t i64, sec, minute, ticks, max_sec;
+    int64_t i64, sec, minute, ticks, carry;
     struct rinex_epoch *new_epochs, *epoch;
     const char *epoc, *end;
     int res;
-    short hh_mm, mm;
+    short hh_mm;
 
     *p_epochs_len = 0;
 
@@ -1081,7 +1081,6 @@ int srnx_get_epochs(
     ticks = srnx->epo2 ? RNX_TICKS_PER_SEC_E12 : RNX_TICKS_PER_SEC_E7;
     minute = 60 * ticks;
     max_time = 2460 * (uint64_t)(100 * ticks) + 61 * (uint64_t)ticks;
-    max_sec = (INT_MAX + (int64_t)1) * (ticks / RNX_TICKS_PER_SEC_E7) - 1;
 
     /* How many epochs are in this file? */
     if (epoc_uleb128(&epoc, end, &n_epoch)
@@ -1154,7 +1153,6 @@ int srnx_get_epochs(
         }
         sec = time % (uint64_t)(100 * ticks);
         hh_mm = time / (uint64_t)(100 * ticks);
-        mm = hh_mm % 100;
 
         /* Unpack this epoch span. */
         for (; len > 0; ++idx, --len)
@@ -1168,24 +1166,28 @@ int srnx_get_epochs(
             epoch->flag = '0';
             epoch->n_sats = 0;
 
-            /* Advance seconds count and check for minute rollover.
-             * Comparison of previous seconds is needed for leap seconds.
+            /* Advance the time of day.  Seconds and minutes that reach
+             * 60 carry into the next higher unit, except that 23:59:60
+             * up to 23:59:61 is a leap second.
              */
             if (len == 1)
                 continue;
-            if (i64 > max_sec - sec)
+            if (i64 > INT64_MAX - sec)
                 goto corrupt;
             sec += i64;
-            if (sec >= minute && sec - i64 < minute)
+            if (sec >= minute && !(hh_mm == 2359 && sec < minute + ticks))
             {
-                sec -= minute;
-                hh_mm += 1;
-                mm += 1;
-                if (mm >= 60)
-                {
-                    hh_mm += 40; /* increment to next "hour" */
-                    mm = 0;
-                }
+                carry = hh_mm % 100 + sec / minute;
+                sec %= minute;
+                carry += (int64_t)(hh_mm / 100) * 60;
+                if (carry >= 25 * 60)
+                    goto corrupt;
+                hh_mm = (carry / 60) * 100 + carry % 60;
+            }
+            if ((uint64_t)hh_mm * (uint64_t)(100 * ticks) + (uint64_t)sec
+                > max_time)
+            {
+                goto corrupt;
             }
         }
     }

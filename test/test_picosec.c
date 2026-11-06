@@ -623,9 +623,9 @@ static void chunk(unsigned char **p, const char *name, const void *data, size_t 
     memcpy(*p, data, size); *p += size;
 }
 
-/* Decodes a hand-made EPO2 payload. */
-static int decode_epo2(const unsigned char *payload, size_t size,
-    struct rinex_epoch **p_epochs, size_t *p_count)
+/* Decodes a hand-made EPOC or EPO2 (\a fourcc) payload. */
+static int decode_epochs(const char *fourcc, const unsigned char *payload,
+    size_t size, struct rinex_epoch **p_epochs, size_t *p_count)
 {
     static const char header[] =
         "     4.02           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n"
@@ -638,13 +638,82 @@ static int decode_epo2(const unsigned char *payload, size_t size,
 
     chunk(&p, "SRNX", version, sizeof version);
     chunk(&p, "RHDR", header, sizeof header - 1);
-    chunk(&p, "EPO2", payload, size);
+    chunk(&p, fourcc, payload, size);
     write_file(raw_path, file, (size_t)(p - file));
     result = srnx_open(&reader, raw_path, 0);
     if (!result)
         result = srnx_get_epochs(reader, p_epochs, p_count);
     srnx_close(reader);
     return result;
+}
+
+static int decode_epo2(const unsigned char *payload, size_t size,
+    struct rinex_epoch **p_epochs, size_t *p_count)
+{
+    return decode_epochs("EPO2", payload, size, p_epochs, p_count);
+}
+
+/* Writes the payload of one span of \a count epochs, \a interval (as
+ * encoded) apart, from \a date and \a time, with no clock offsets. */
+static size_t one_span(unsigned char *payload, uint64_t count,
+    int64_t interval, uint64_t date, uint64_t time)
+{
+    unsigned char *p = payload;
+
+    put_u64(&p, count);
+    put_u64(&p, interval < 0 ? ((uint64_t)-interval << 1) - 1 : (uint64_t)interval << 1);
+    put_u64(&p, count - 1);
+    put_u64(&p, date);
+    put_u64(&p, time);
+    return (size_t)(p - payload);
+}
+
+/* Spans whose steps carry more than one minute, or reach a leap second. */
+static void test_span_carry(void)
+{
+    const uint64_t e7_min = 1000000000ULL, e7_hour = 100 * e7_min;
+    const uint64_t ps_min = 100000000000000ULL, ps_hour = 100 * ps_min;
+    unsigned char payload[64];
+    struct rinex_epoch *epochs = NULL;
+    size_t count = 0, size;
+    int res;
+
+    /* Five minutes apart: 00:00, 00:05, 00:10 (-300 is 300 whole seconds). */
+    size = one_span(payload, 3, -300, 20241001, 0);
+    res = decode_epochs("EPOC", payload, size, &epochs, &count);
+    ok(res == 0 && count == 3 && epochs[0].hh_mm == 0 && epochs[1].hh_mm == 5
+        && epochs[2].hh_mm == 10 && epochs[2].sec_e7 == 0,
+        "EPOC steps of 5 minutes carry minutes (res %d)", res);
+
+    /* 216 s from 13:11:12 gives 13:14:48 and 13:18:24. */
+    size = one_span(payload, 3, 216000000000000LL, 20060324,
+        13 * ps_hour + 11 * ps_min + 12000000000000ULL);
+    res = decode_epo2(payload, size, &epochs, &count);
+    ok(res == 0 && count == 3 && epochs[1].hh_mm == 1314
+        && epochs[1].sec_e7 == 480000000 && epochs[2].hh_mm == 1318
+        && epochs[2].sec_e7 == 240000000,
+        "EPO2 steps of 216 s carry minutes (res %d)", res);
+
+    /* Two hours from 21:30 carry minutes into hours: 23:30. */
+    size = one_span(payload, 2, -7200, 20241001, 21 * e7_hour + 30 * e7_min);
+    res = decode_epochs("EPOC", payload, size, &epochs, &count);
+    ok(res == 0 && count == 2 && epochs[1].hh_mm == 2330,
+        "EPOC steps of 2 hours carry minutes into hours (res %d)", res);
+
+    /* Half seconds from 23:59:59.5 reach the leap second 23:59:60. */
+    size = one_span(payload, 3, 5000000, 20161231,
+        23 * e7_hour + 59 * e7_min + 595000000);
+    res = decode_epochs("EPOC", payload, size, &epochs, &count);
+    ok(res == 0 && count == 3 && epochs[1].hh_mm == 2359
+        && epochs[1].sec_e7 == 600000000 && epochs[2].hh_mm == 2359
+        && epochs[2].sec_e7 == 605000000,
+        "EPOC spans keep the leap second 23:59:60 (res %d)", res);
+
+    /* Two hours from 23:30 would be 25:30. */
+    size = one_span(payload, 2, -7200, 20241001, 23 * e7_hour + 30 * e7_min);
+    res = decode_epochs("EPOC", payload, size, &epochs, &count);
+    ok(res == SRNX_CORRUPT, "EPOC steps past the end of the day are rejected (res %d)", res);
+    free(epochs);
 }
 
 static void test_epo2_decoding(void)
@@ -701,6 +770,7 @@ int main(void)
     test_srnx();
     test_rate_predictor();
     test_epo2_decoding();
+    test_span_carry();
 
     remove(ps_path);
     remove(crx_path);
