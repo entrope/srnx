@@ -86,13 +86,69 @@ int rnx_v2_parse_time(struct rnx_v234_parser *p, const char *line)
     return 0;
 }
 
+/** Sets the RINEX 2 observation count \a value for every satellite system
+ * of \a p.  Some files list 'G' on their first line but have
+ * observations for multiple satellite systems.
+ */
+static void rnx_v2_set_n_obs(struct rnx_v234_parser *p, int value)
+{
+    p->base.n_obs[' ' & 31] = value;
+    p->base.n_obs['C' & 31] = value;
+    p->base.n_obs['E' & 31] = value;
+    p->base.n_obs['G' & 31] = value;
+    p->base.n_obs['J' & 31] = value;
+    p->base.n_obs['R' & 31] = value;
+    p->base.n_obs['S' & 31] = value;
+}
+
+/* Doc comment in rnx_priv.h. */
+rinex_error_t rnx_event_obs_types(struct rnx_v234_parser *p)
+{
+    static const char v2_label[] = "# / TYPES OF OBSERV";
+    static const char v3_label[] = "SYS / # / OBS TYPES";
+    const char *line = p->base.buffer, *eol;
+    const char *end = p->base.buffer + p->base.buffer_len;
+    int value;
+
+    for (; line < end; line = eol + 1)
+    {
+        eol = memchr(line, '\n', end - line);
+        if (!eol)
+            eol = end;
+        if (eol - line < 60 + (int)sizeof v2_label - 1)
+            continue;
+
+        /* As CRX2RNX does, a count in a record's first line replaces the
+         * observation count (for every system in RINEX 2, or for the
+         * system named in column 1 for RINEX 3 and 4). */
+        if (!memcmp(line + 60, v2_label, sizeof v2_label - 1) && line[5] != ' ')
+        {
+            if (parse_uint(&value, line, 6) || value < 1 || value > UCHAR_MAX)
+            {
+                rnx_errorf(&p->base, "invalid observation count in event: %.6s", line);
+                return RINEX_ERR_BAD_FORMAT;
+            }
+            rnx_v2_set_n_obs(p, value);
+        }
+        else if (!memcmp(line + 60, v3_label, sizeof v3_label - 1) && line[0] != ' ')
+        {
+            if (parse_uint(&value, line + 3, 3) || value < 1 || value > UCHAR_MAX)
+            {
+                rnx_errorf(&p->base, "invalid observation count in event: %.6s", line);
+                return RINEX_ERR_BAD_FORMAT;
+            }
+            p->base.n_obs[line[0] & 31] = value;
+        }
+    }
+
+    return RINEX_SUCCESS;
+}
+
 /* Doc comment in rnx_priv.h. */
 rinex_error_t rnx_read_v2(struct rinex_parser *p_)
 {
     struct rnx_v234_parser *p = (struct rnx_v234_parser *)p_;
-    const char *line;
-    rinex_error_t err;
-    int res, nn, n_sats, body_ofs, line_len;
+    int res;
 
     /* Make sure we have an epoch to parse. */
     res = rnx_get_newlines(p_, &p->parse_ofs, NULL, 0, 1);
@@ -100,6 +156,17 @@ rinex_error_t rnx_read_v2(struct rinex_parser *p_)
     {
         return res;
     }
+    return rnx_v2_read_record(p, res);
+}
+
+/* Doc comment in rnx_priv.h. */
+rinex_error_t rnx_v2_read_record(struct rnx_v234_parser *p, int res)
+{
+    struct rinex_parser *p_ = &p->base;
+    const char *line;
+    rinex_error_t err;
+    int nn, n_sats, body_ofs, line_len;
+
     line = p->base.stream->buffer + p->parse_ofs;
     if ((uint64_t)res < p->parse_ofs + 33)
     {
@@ -192,6 +259,8 @@ rinex_error_t rnx_read_v2(struct rinex_parser *p_)
         {
             err = rnx_copy_text(p, res);
             p->parse_ofs = res;
+            if (err == RINEX_SUCCESS)
+                err = rnx_event_obs_types(p);
         }
 
         /* and we are done */
@@ -278,9 +347,7 @@ int rnx_v34_parse_ps(struct rinex_epoch *epoch, const char *field, int len)
 rinex_error_t rnx_read_v34(struct rinex_parser *p_)
 {
     struct rnx_v234_parser *p = (struct rnx_v234_parser *)p_;
-    const char *line;
-    int res, n_sats, line_len, body_ofs;
-    rinex_error_t err;
+    int res;
 
     /* Make sure we have an epoch to parse. */
     res = rnx_get_newlines(p_, &p->parse_ofs, NULL, 0, 1);
@@ -288,6 +355,17 @@ rinex_error_t rnx_read_v34(struct rinex_parser *p_)
     {
         return res;
     }
+    return rnx_v34_read_record(p, res);
+}
+
+/* Doc comment in rnx_priv.h. */
+rinex_error_t rnx_v34_read_record(struct rnx_v234_parser *p, int res)
+{
+    struct rinex_parser *p_ = &p->base;
+    const char *line;
+    int n_sats, line_len, body_ofs;
+    rinex_error_t err;
+
     line = p->base.stream->buffer + p->parse_ofs;
     if ((uint64_t)res < p->parse_ofs + 35)
     {
@@ -377,6 +455,8 @@ rinex_error_t rnx_read_v34(struct rinex_parser *p_)
          * (header plus data) for special events. */
         err = rnx_copy_text(p, res);
         p->parse_ofs = res;
+        if (err == RINEX_SUCCESS)
+            err = rnx_event_obs_types(p);
         return err;
     }
 
@@ -454,17 +534,8 @@ static const char *rnx_open_v2(struct rnx_v234_parser *p, int hdr_ofs)
     {
         return rnx_errorf(&p->base, "Invalid number of observations: '%.*s'", 6, line);
     }
-    /* Initialize all the satellite systems unconditionally.
-     * Some files list 'G' on their first line but have observations
-     * for multiple satellite systems.
-     */
-    p->base.n_obs[' ' & 31] = value;
-    p->base.n_obs['C' & 31] = value;
-    p->base.n_obs['E' & 31] = value;
-    p->base.n_obs['G' & 31] = value;
-    p->base.n_obs['J' & 31] = value;
-    p->base.n_obs['R' & 31] = value;
-    p->base.n_obs['S' & 31] = value;
+    /* Initialize all the satellite systems unconditionally. */
+    rnx_v2_set_n_obs(p, value);
 
     /* Initially assume 500 observations/epoch is enough space. */
     p->obs_alloc = 500;

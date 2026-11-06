@@ -647,6 +647,30 @@ static int event_has_time(const char *text, int len, int version)
     return len > col && text[col] >= '0' && text[col] <= '9';
 }
 
+/** Does special event record text \a text hold an observation type
+ * record, which changes the codes of later observation records?
+ */
+static int event_changes_types(const char *text, int len)
+{
+    static const char v2_label[] = "# / TYPES OF OBSERV";
+    static const char v3_label[] = "SYS / # / OBS TYPES";
+    const char *line = text, *end = text + len, *eol;
+
+    for (; line < end; line = eol + 1)
+    {
+        eol = memchr(line, '\n', end - line);
+        if (!eol)
+            eol = end;
+        if (eol - line >= 60 + (int)sizeof v2_label - 1
+            && (!memcmp(line + 60, v2_label, sizeof v2_label - 1)
+                || !memcmp(line + 60, v3_label, sizeof v3_label - 1)))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* ---- Passes over the input ---- */
 
 /** Read all of \a in, recording its header and epoch statistics.
@@ -683,6 +707,18 @@ static int scan_input(struct input *in)
 
     while ((res = p->read(p)) == RINEX_SUCCESS)
     {
+        /* Each input's records follow its own header's codes, and an
+         * overlapping event may be dropped, so the output could not
+         * describe its records' codes correctly. */
+        if (!is_obs_flag(p->epoch.flag)
+            && event_changes_types(p->buffer, p->buffer_len))
+        {
+            fprintf(stderr, "%s: %s: observation types change at %08d %04d,"
+                " which rinex-merge does not support\n", argv0, in->name,
+                p->epoch.yyyy_mm_dd, p->epoch.hh_mm);
+            status = 1;
+            break;
+        }
         if (!is_obs_flag(p->epoch.flag))
             continue;
         t_e7 = rnx_epoch_time_e7(&p->epoch);
@@ -700,7 +736,7 @@ static int scan_input(struct input *in)
         in->last_e7 = t_e7;
         ++in->n_epochs;
     }
-    if (res != RINEX_EOF)
+    if (!status && res != RINEX_EOF)
     {
         fprintf(stderr, "%s: %s: read error: %s\n", argv0, in->name,
             p->errmsg[0] ? p->errmsg : "unknown error");

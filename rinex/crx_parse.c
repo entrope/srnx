@@ -670,7 +670,13 @@ static rinex_error_t crx_read_v2(struct rinex_parser *p_)
     line_len = strchr(line, '\n') - line;
 
     /* What is the line format? */
-    if (line[0] == ' ') /* delta header line */
+    if (line[0] == ' ' && crx->need_init)
+    {
+        rnx_errorf(p_, "expected initialization line after special event, got %.*s",
+            crx_quote_len(line, 40), line);
+        return RINEX_ERR_BAD_FORMAT;
+    }
+    else if (line[0] == ' ') /* delta header line */
     {
         int old_n_sats = p_->epoch.n_sats;
 
@@ -730,9 +736,30 @@ static rinex_error_t crx_read_v2(struct rinex_parser *p_)
         rnx_errorf(p_, "expected full initialization line, got %.*ds", line_len, line);
         return RINEX_ERR_BAD_FORMAT;
     }
-    else if (line[28] == '0' || line[28] == '1' || line[28] == '6')
+    else if (line[28] == '6')
+    {
+        /* CRX2RNX passes cycle slip records (like special events) through
+         * uncompressed, as RINEX text with '&' in column 1, and
+         * rnx_v2_read_record() reads them as RINEX 2 (after making room
+         * for the observations here).  RNX2CRX copies only n_sats lines,
+         * which is the RINEX 2 layout when there are at most 12
+         * satellites and 5 observation types; it fails for other files.
+         */
+        int n_obs = p_->n_obs[' ' & 31];
+
+        crx->need_init = 1;
+        if (parse_uint(&ii, line + 29, 3) == 0)
+        {
+            err = crx_ensure_obs(crx, ii * n_obs);
+            if (err != RINEX_SUCCESS)
+                return err;
+        }
+        return rnx_v2_read_record(p, res);
+    }
+    else if (line[28] == '0' || line[28] == '1')
     {
         /* Observation epoch: copy the header line to epoch_text. */
+        crx->need_init = 0;
         err = crx_line_space(crx, line_len + 1);
         if (err < 0)
             return err;
@@ -800,6 +827,8 @@ static rinex_error_t crx_read_v2(struct rinex_parser *p_)
             /* Replace leading '&' with a space to be RINEX. */
             p->base.buffer[0] = ' ';
             p->parse_ofs = eol;
+            crx->need_init = 1;
+            err = rnx_event_obs_types(p);
         }
         return err;
     }
@@ -876,11 +905,18 @@ static rinex_error_t crx_read_v34(struct rinex_parser *p_)
     int res, line_len, ii, nn, n_sats, n_obs_sys, is_init, old_n_sats;
     rinex_error_t err;
 
-    /* Get the epoch header line. */
-    res = rnx_get_newlines(p_, &p->parse_ofs, NULL, 0, 1);
-    if (res <= RINEX_EOF)
-        return res;
-    line = p_->stream->buffer + p->parse_ofs;
+    /* Get the epoch header line, skipping escape lines ('&' in column 1),
+     * which CRINEX 3 allows (and CRX2RNX skips) before any epoch line. */
+    for (;;)
+    {
+        res = rnx_get_newlines(p_, &p->parse_ofs, NULL, 0, 1);
+        if (res <= RINEX_EOF)
+            return res;
+        line = p_->stream->buffer + p->parse_ofs;
+        if (line[0] != '&')
+            break;
+        p->parse_ofs = res;
+    }
     line_len = strchr(line, '\n') - line;
 
     if (line_len < 2)
@@ -893,8 +929,39 @@ static rinex_error_t crx_read_v34(struct rinex_parser *p_)
     is_init = (line[0] == '>');
     old_n_sats = p_->epoch.n_sats;
 
+    if (!is_init && crx->need_init)
+    {
+        rnx_errorf(p_, "expected initialization line after special event, got %.*s",
+            crx_quote_len(line, 40), line);
+        p->parse_ofs = res;
+        return RINEX_ERR_BAD_FORMAT;
+    }
+    else if (is_init && line_len >= 35 && line[31] == '6')
+    {
+        /* CRX2RNX passes cycle slip records (like special events) through
+         * as RINEX text, so read this one as RINEX, after making room
+         * for its observations.
+         */
+        int max_obs = 0;
+
+        crx->need_init = 1;
+        for (ii = 0; ii < 32; ++ii)
+        {
+            if (max_obs < p_->n_obs[ii])
+                max_obs = p_->n_obs[ii];
+        }
+        if (parse_uint(&n_sats, line + 32, 3) == 0)
+        {
+            err = crx_ensure_obs(crx, n_sats * max_obs);
+            if (err != RINEX_SUCCESS)
+                return err;
+        }
+        return rnx_v34_read_record(p, res);
+    }
+
     if (is_init)
     {
+        crx->need_init = 0;
         /* Full initialization: copy entire epoch line to epoch_text. */
         err = crx_line_space(crx, line_len);
         if (err < 0)
@@ -947,6 +1014,9 @@ static rinex_error_t crx_read_v34(struct rinex_parser *p_)
         }
         err = crx_copy_event(crx, res);
         p->parse_ofs = res;
+        crx->need_init = 1;
+        if (err == RINEX_SUCCESS)
+            err = rnx_event_obs_types(p);
         return err;
     }
 

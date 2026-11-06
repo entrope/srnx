@@ -482,17 +482,77 @@ static int collect_events(
 static struct rinex_parser *records[2];
 static int records_failed[2];
 
+/** layouts[0] and layouts[1] are the observation layouts of data1 and
+ * data2 after their first layout_next[] events (if layout_ready[]).
+ */
+static struct rinex_layout layouts[2];
+static int layout_next[2];
+static int layout_ready[2];
+
+/** The observation layout in effect at event \a ev_idx of \a data (file
+ * number \a which), or NULL if an earlier event's types are invalid.
+ */
+static const struct rinex_layout *layout_at(
+    int which,
+    const struct rinex_data *data,
+    int ev_idx
+)
+{
+    int flag_col = (data->rinex_version == 2) ? 28 : 31;
+
+    if (!layout_ready[which] || ev_idx < layout_next[which])
+    {
+        if (layout_ready[which])
+            rinex_layout_free(&layouts[which]);
+        layout_ready[which] = 0;
+        if (rinex_layout_init(&layouts[which], data))
+            return NULL;
+        layout_ready[which] = 1;
+        layout_next[which] = 0;
+    }
+    for (; layout_next[which] < ev_idx; ++layout_next[which])
+    {
+        const struct rinex_event *ev = &data->event[layout_next[which]];
+
+        if (ev->text_len > flag_col && ev->text[flag_col] >= '2'
+            && ev->text[flag_col] <= '5'
+            && rinex_layout_event(&layouts[which], data, ev->text, ev->text_len))
+        {
+            return NULL;
+        }
+    }
+    return &layouts[which];
+}
+
+/** The field of \a layout that holds header code \a idx of system
+ * \a sys, or -1 if none does (or \a idx is -1).
+ */
+static int layout_field(const struct rinex_layout *layout, int sys, int idx)
+{
+    int ii;
+
+    for (ii = 0; idx >= 0 && ii < layout->n_fields[sys]; ++ii)
+    {
+        if (layout->field[sys][ii] == idx)
+            return ii;
+    }
+    return -1;
+}
+
 /** Parse event \a ev of \a data (file number \a which, 0 or 1), which
- * should be a flag-1 or flag-6 record.  Returns the parser holding the
- * record, or NULL if it cannot be parsed.
+ * should be a flag-1 or flag-6 record, with the observation types of
+ * \a layout.  Returns the parser holding the record, or NULL if it cannot
+ * be parsed.
  */
 static const struct rinex_parser *parse_obs_event(
     int which,
     const struct rinex_data *data,
+    const struct rinex_layout *layout,
     const struct rinex_event *ev
 )
 {
     struct rinex_parser *p;
+    int ii;
 
     if (!records[which] && !records_failed[which]
         && rinex_open_records(&records[which], data->file_header,
@@ -501,7 +561,11 @@ static const struct rinex_parser *parse_obs_event(
         records_failed[which] = 1;
     }
     p = records[which];
-    if (!p || rinex_parse_record(p, ev->text, ev->text_len) != RINEX_SUCCESS
+    if (!p || !layout)
+        return NULL;
+    for (ii = 0; ii < 32; ++ii)
+        p->n_obs[ii] = (unsigned char)layout->n_fields[ii];
+    if (rinex_parse_record(p, ev->text, ev->text_len) != RINEX_SUCCESS
         || (p->epoch.flag != '1' && p->epoch.flag != '6'))
     {
         return NULL;
@@ -559,11 +623,16 @@ static int compare_obs_events(
 )
 {
     const struct rinex_parser *p1, *p2;
+    const struct rinex_layout *lay1, *lay2;
     char sat_id[5];
     int ii, jj, diff, any_diff = 0;
 
-    p1 = parse_obs_event(0, &data1, e1);
-    p2 = parse_obs_event(1, &data2, e2);
+    /* The second layout_at() call cannot invalidate the first's result,
+     * which is for the other file. */
+    lay1 = layout_at(0, &data1, (int)(e1 - data1.event));
+    lay2 = layout_at(1, &data2, (int)(e2 - data2.event));
+    p1 = parse_obs_event(0, &data1, lay1, e1);
+    p2 = parse_obs_event(1, &data2, lay2, e2);
     if (!p1 || !p2)
         return 0;
 
@@ -602,8 +671,10 @@ static int compare_obs_events(
             int64_t o1, o2;
             char l1, l2, ss1, ss2;
 
-            event_value(p1, sv1, pair->idx1, &o1, &l1, &ss1);
-            event_value(p2, sv2, pair->idx2, &o2, &l2, &ss2);
+            event_value(p1, sv1, layout_field(lay1, sv1->system & 31, pair->idx1),
+                &o1, &l1, &ss1);
+            event_value(p2, sv2, layout_field(lay2, sv2->system & 31, pair->idx2),
+                &o2, &l2, &ss2);
             compare_value(desc, sat_id, pair, o1, l1, ss1, o2, l2, ss2, &diff);
         }
         any_diff |= diff;
@@ -622,6 +693,42 @@ static int compare_obs_events(
     if (any_diff)
         found_mismatch();
     return 1;
+}
+
+/** Length of the line at \a text (\a len bytes left), without its line
+ * feed or trailing blanks; sets \a *next to the start of the next line.
+ */
+static size_t event_line(const char *text, size_t len, size_t *next)
+{
+    const char *eol = memchr(text, '\n', len);
+    size_t line_len = eol ? (size_t)(eol - text) : len;
+
+    *next = eol ? line_len + 1 : len;
+    while (line_len > 0 && text[line_len - 1] == ' ')
+        line_len--;
+    return line_len;
+}
+
+/** Whether event texts \a t1 and \a t2 match line by line, ignoring
+ * trailing blanks (which, for example, RNX2CRX removes).
+ */
+static int event_text_equal(const char *t1, size_t len1,
+    const char *t2, size_t len2)
+{
+    while (len1 > 0 && len2 > 0)
+    {
+        size_t next1, next2;
+        size_t line1 = event_line(t1, len1, &next1);
+        size_t line2 = event_line(t2, len2, &next2);
+
+        if (line1 != line2 || memcmp(t1, t2, line1) != 0)
+            return 0;
+        t1 += next1;
+        len1 -= next1;
+        t2 += next2;
+        len2 -= next2;
+    }
+    return len1 == 0 && len2 == 0;
 }
 
 /** Match the events in \a r1 (from file1) against those in \a r2 (from
@@ -674,8 +781,8 @@ static void match_events(
             {
                 /* compared */
             }
-            else if (e1->text_len != e2->text_len
-                || memcmp(e1->text, e2->text, (size_t)e1->text_len) != 0)
+            else if (!event_text_equal(e1->text, (size_t)e1->text_len,
+                e2->text, (size_t)e2->text_len))
             {
                 printf("%s: %s text differs\n", file1_name, desc);
                 found_mismatch();
@@ -719,6 +826,9 @@ static void compare_events(void)
         if (records[n1])
             records[n1]->destroy(records[n1]);
         records[n1] = NULL;
+        if (layout_ready[n1])
+            rinex_layout_free(&layouts[n1]);
+        layout_ready[n1] = 0;
     }
 }
 

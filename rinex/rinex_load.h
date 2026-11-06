@@ -199,6 +199,46 @@ struct rinex_data
     int event_alloc;
 };
 
+/** rinex_layout says which observation codes the fields of a satellite's
+ * observation record hold, for each satellite system.  It starts with
+ * the codes in the file header, in order; a special event record (epoch
+ * flag 2-5) holding a `# / TYPES OF OBSERV` or `SYS / # / OBS TYPES`
+ * record replaces them for the records that follow it.
+ */
+struct rinex_layout
+{
+    /** n_fields[sys & 31] is the number of fields per satellite of
+     * system \a sys, or 0 if the header does not define the system.
+     */
+    int n_fields[32];
+
+    /** field[sys & 31][k] is the index, in rinex_data.sys[sys & 31].obs,
+     * of the observation code that field \a k holds.
+     */
+    short *field[32];
+
+    /** error holds the reason for the last failure. */
+    char error[96];
+};
+
+/** rinex_layout_init starts \a layout with the header codes of \a data.
+ * \returns NULL on success, else an explanation of the failure.
+ */
+const char *rinex_layout_init(struct rinex_layout *layout,
+    const struct rinex_data *data);
+
+/** rinex_layout_event applies any observation type records in the special
+ * event record \a text (\a text_len bytes, starting with its epoch line)
+ * to \a layout.  Each code they list must be one of the header codes of
+ * \a data, since rinex_data (like SRNX) keeps one column per header code.
+ * \returns NULL on success, else an explanation of the failure.
+ */
+const char *rinex_layout_event(struct rinex_layout *layout,
+    const struct rinex_data *data, const char *text, int text_len);
+
+/** rinex_layout_free deallocates the contents of \a layout. */
+void rinex_layout_free(struct rinex_layout *layout);
+
 /** rinex_load loads an entire RINEX file into memory.
  *
  * \param[in] stream Input stream to read from.  It should be opened and

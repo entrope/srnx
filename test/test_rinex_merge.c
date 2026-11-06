@@ -180,7 +180,7 @@ int main(void)
     char *whole, *merged, *hdr, *text;
     int res;
 
-    plan(20);
+    plan(21);
     setenv("SOURCE_DATE_EPOCH", "1700000000", 1);
 
     res = run_merge("-o tm_whole.rnx " FIXTURE_V3_PATH);
@@ -277,6 +277,22 @@ int main(void)
         "same-time flag-4 event is kept");
     free(merged);
 
+    /* A special event that restates the G observation types (its two
+     * header lines), which could change later records' codes. */
+    {
+        const char *start = strstr(header, "\nG   18 ");
+        const char *end = start ? strchr(strchr(start + 1, '\n') + 1, '\n') : NULL;
+        char event[256];
+
+        if (!end || end - start > 200)
+            BAIL_OUT("no G observation types in the fixture header");
+        snprintf(event, sizeof event, "> 2020 07 07 00 00 15.0000000  4  2%.*s\n",
+            (int)(end - start), start);
+        write_piece("tm_types.rnx", header, 0, epochs[0], event, epochs[1], NULL);
+        res = run_merge("tm_types.rnx > /dev/null");
+        ok(res != 0, "a change of observation types is rejected");
+    }
+
     /* The output must not overwrite an input. */
     remove("tm_sym.rnx");
     remove("tm_hard.rnx");
@@ -307,6 +323,7 @@ int main(void)
     remove("tm_s3.rnx");
     remove("tm_same.rnx");
     remove("tm_same_out.rnx");
+    remove("tm_types.rnx");
     remove("tm_whole.rnx");
     remove("tm_merged.rnx");
     remove("tm_gap.rnx");

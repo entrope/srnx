@@ -310,6 +310,12 @@ struct crx_v23_parser
      */
     char has_picosec;
 
+    /** need_init is nonzero after a special event record (flags 2-6,
+     * which CRINEX stores uncompressed), when the next epoch line must be
+     * an initialization line, as CRX2RNX requires.
+     */
+    char need_init;
+
     /** sattab is a reusable satellite reorder table for v2 delta epochs.
      * sattab[i] is the index of the i-th new satellite in the old list,
      * or -1 if it is new.
@@ -448,8 +454,29 @@ int rnx_v2_parse_time(
 /** rnx_read_v2 reads an observation data record from \a p_. */
 rinex_error_t rnx_read_v2(struct rinex_parser *p_);
 
+/** rnx_v2_read_record reads the RINEX 2 data record whose epoch line
+ * starts at \a p->parse_ofs and ends just before offset \a eol (one past
+ * its newline).  Column 1 of the epoch line is not examined, so this also
+ * reads a CRINEX 1.0 record that CRX2RNX passes through verbatim.
+ */
+rinex_error_t rnx_v2_read_record(struct rnx_v234_parser *p, int eol);
+
 /** rnx_read_v34 reads an observation data record from \a p_. */
 rinex_error_t rnx_read_v34(struct rinex_parser *p_);
+
+/** rnx_v34_read_record reads the RINEX 3 or 4 data record whose epoch
+ * line starts at \a p->parse_ofs and ends just before offset \a eol (one
+ * past its newline).
+ */
+rinex_error_t rnx_v34_read_record(struct rnx_v234_parser *p, int eol);
+
+/** rnx_event_obs_types applies any `# / TYPES OF OBSERV` or
+ * `SYS / # / OBS TYPES` records in the special event record in
+ * \a p->base.buffer to \a p->base.n_obs, as CRX2RNX does, so that later
+ * observation records are read with the new observation counts.
+ * \returns RINEX_SUCCESS, or RINEX_ERR_BAD_FORMAT for a bad count.
+ */
+rinex_error_t rnx_event_obs_types(struct rnx_v234_parser *p);
 
 /** rnx_has_crlf checks whether the first line in \a stream's buffer
  * ends with CR LF.

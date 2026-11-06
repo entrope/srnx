@@ -673,18 +673,203 @@ static const char *observation_event(const struct rinex_parser *p, int version,
     return NULL;
 }
 
+/* Doc comment in rinex_load.h. */
+void rinex_layout_free(struct rinex_layout *layout)
+{
+    int ii;
+
+    for (ii = 0; ii < 32; ++ii)
+    {
+        free(layout->field[ii]);
+        layout->field[ii] = NULL;
+        layout->n_fields[ii] = 0;
+    }
+}
+
+/* Doc comment in rinex_load.h. */
+const char *rinex_layout_init(struct rinex_layout *layout,
+    const struct rinex_data *data)
+{
+    int ii, kk, n_obs;
+
+    memset(layout, 0, sizeof *layout);
+    for (ii = 0; ii < 32; ++ii)
+    {
+        n_obs = data->sys[ii].n_obs;
+        if (n_obs <= 0)
+            continue;
+        layout->field[ii] = malloc((size_t)n_obs * sizeof *layout->field[ii]);
+        if (!layout->field[ii])
+        {
+            rinex_layout_free(layout);
+            return "unable to allocate observation layout";
+        }
+        for (kk = 0; kk < n_obs; ++kk)
+            layout->field[ii][kk] = kk;
+        layout->n_fields[ii] = n_obs;
+    }
+    return NULL;
+}
+
+/** Reads the codes of the observation type record starting at \a line
+ * (whose line ends at \a *p_eol, and the record before \a end) as
+ * indices into \a p_sys->obs, into \a idx; advances \a *p_eol to the end
+ * of the record's last line.  Returns the number of codes, or -1 after
+ * describing the problem in \a layout->error.
+ */
+static int layout_read_codes(struct rinex_layout *layout, int version,
+    const struct rinex_system_data *p_sys, char sys_id, const char *line,
+    const char **p_eol, const char *end, short *idx)
+{
+    static const char v2_label[] = "# / TYPES OF OBSERV";
+    static const char v3_label[] = "SYS / # / OBS TYPES";
+    const char *label = (version == 2) ? v2_label : v3_label;
+    const char *eol = *p_eol;
+    int per_line = (version == 2) ? 9 : 13;
+    int width = (version == 2) ? 6 : 4;
+    int first = (version == 2) ? 10 : 7;
+    int code_len = (version == 2) ? 2 : 3;
+    int count, ii, jj, col;
+
+    if ((version == 2 ? parse_uint(&count, line, 6) : parse_uint(&count, line + 3, 3))
+        || count < 1)
+    {
+        snprintf(layout->error, sizeof layout->error,
+            "bad observation type count in event: %.6s", line);
+        return -1;
+    }
+    if (count > p_sys->n_obs)
+    {
+        snprintf(layout->error, sizeof layout->error,
+            "event lists %d observation types for %c; the header has %d",
+            count, sys_id, p_sys->n_obs);
+        return -1;
+    }
+
+    for (ii = 0; ii < count; ++ii)
+    {
+        /* Each continuation line has the same label and a blank first
+         * column (RINEX 3/4) or count (RINEX 2). */
+        if (ii > 0 && ii % per_line == 0)
+        {
+            line = eol + 1;
+            eol = (line < end) ? memchr(line, '\n', end - line) : NULL;
+            if (!eol)
+                eol = end;
+            if (eol - line < 60 + (int)sizeof v2_label - 1
+                || memcmp(line + 60, label, sizeof v2_label - 1)
+                || line[version == 2 ? 5 : 0] != ' ')
+            {
+                snprintf(layout->error, sizeof layout->error,
+                    "incomplete observation type record in event for %c", sys_id);
+                return -1;
+            }
+        }
+
+        col = first + width * (ii % per_line);
+        for (jj = 0; jj < p_sys->n_obs; ++jj)
+        {
+            if (!memcmp(p_sys->obs[jj], line + col, code_len))
+                break;
+        }
+        if (jj == p_sys->n_obs)
+        {
+            snprintf(layout->error, sizeof layout->error,
+                "event adds observation type %.*s for %c, which is not in the header",
+                code_len, line + col, sys_id);
+            return -1;
+        }
+        idx[ii] = jj;
+        for (jj = 0; jj < ii; ++jj)
+        {
+            if (idx[jj] == idx[ii])
+            {
+                snprintf(layout->error, sizeof layout->error,
+                    "event lists observation type %.*s for %c twice",
+                    code_len, line + col, sys_id);
+                return -1;
+            }
+        }
+    }
+
+    *p_eol = eol;
+    return count;
+}
+
+/* Doc comment in rinex_load.h. */
+const char *rinex_layout_event(struct rinex_layout *layout,
+    const struct rinex_data *data, const char *text, int text_len)
+{
+    static const char v2_label[] = "# / TYPES OF OBSERV";
+    static const char v3_label[] = "SYS / # / OBS TYPES";
+    int version = data->rinex_version;
+    const char *label = (version == 2) ? v2_label : v3_label;
+    const char *line, *eol, *end = text + text_len;
+    short idx[1000];
+    int ii, count, sys;
+
+    for (line = text; line < end; line = eol + 1)
+    {
+        eol = memchr(line, '\n', end - line);
+        if (!eol)
+            eol = end;
+
+        /* As for rnx_event_obs_types(), a record starts with a count in
+         * RINEX 2, or a system letter in RINEX 3 and 4. */
+        if (eol - line < 60 + (int)sizeof v2_label - 1
+            || memcmp(line + 60, label, sizeof v2_label - 1)
+            || line[version == 2 ? 5 : 0] == ' ')
+        {
+            continue;
+        }
+
+        sys = (version == 2) ? 0 : (line[0] & 31);
+        if (data->sys[sys].n_obs <= 0)
+        {
+            snprintf(layout->error, sizeof layout->error,
+                "event lists observation types for %c, which is not in the header",
+                line[0]);
+            return layout->error;
+        }
+        if (data->sys[sys].n_obs > (int)(sizeof idx / sizeof idx[0]))
+        {
+            snprintf(layout->error, sizeof layout->error,
+                "too many observation types for %c", version == 2 ? 'G' : line[0]);
+            return layout->error;
+        }
+        count = layout_read_codes(layout, version, &data->sys[sys],
+            version == 2 ? 'G' : line[0], line, &eol, end, idx);
+        if (count < 0)
+            return layout->error;
+
+        /* RINEX 2 lists one set of codes for every system. */
+        for (ii = 0; ii < 32; ++ii)
+        {
+            if (layout->field[ii] && (version == 2 || ii == sys))
+            {
+                memcpy(layout->field[ii], idx, (size_t)count * sizeof idx[0]);
+                layout->n_fields[ii] = count;
+            }
+        }
+    }
+
+    return NULL;
+}
+
 const char *rinex_load(struct rinex_stream *stream, struct rinex_data *out)
 {
     struct rinex_parser *p = NULL;
     struct rinex_range *p_range;
     struct rinex_system_data *p_sys;
     struct rinex_satellite_data *p_sv;
+    struct rinex_layout layout;
     const char *errmsg;
     char sys_id, lli, ssi, *buf;
     int64_t obs;
-    int ii, jj, kk, ofs, res, svn, ver_ofs;
+    int ii, jj, kk, ll, ofs, res, svn, ver_ofs, n_fields;
 
     /* Initialize our output structure. */
+    memset(&layout, 0, sizeof layout);
     memset(out, 0, sizeof *out);
     out->file_header = NULL;
     out->epoch = NULL;
@@ -744,6 +929,9 @@ const char *rinex_load(struct rinex_stream *stream, struct rinex_data *out)
     errmsg = rnx_data_init_cons(out);
     if (errmsg)
         goto fail_errmsg;
+    errmsg = rinex_layout_init(&layout, out);
+    if (errmsg)
+        goto fail_errmsg;
 
     /* Scan the records in the file. */
     while ((res = p->read(p)) > 0)
@@ -755,6 +943,17 @@ const char *rinex_load(struct rinex_stream *stream, struct rinex_data *out)
                 struct rinex_event *ev;
                 char *text = NULL;
                 int text_len = p->buffer_len;
+
+                /* Records after this one may hold different codes. */
+                if (p->epoch.flag != '1' && p->epoch.flag != '6'
+                    && rinex_layout_event(&layout, out, p->buffer, p->buffer_len))
+                {
+                    char when[64];
+                    snprintf(out->error, sizeof out->error, "%s (at %s)",
+                        layout.error, rnx_format_epoch(when, &p->epoch));
+                    errmsg = out->error;
+                    goto fail_errmsg;
+                }
 
                 if (out->event_used >= out->event_alloc)
                 {
@@ -856,13 +1055,37 @@ const char *rinex_load(struct rinex_stream *stream, struct rinex_data *out)
                     goto fail_errmsg;
             }
 
-            /* Save the observations. */
+            /* Save the observations, each under its header code. */
             jj = p->sats[ii].obs_0;
-            for (kk = 0; kk < p_sys->n_obs; ++kk)
+            n_fields = layout.n_fields[sys_id & 31];
+            if (n_fields != p->n_obs[p->sats[ii].system & 31])
             {
-                obs = p->obs[jj + kk];
-                lli = p->lli[jj + kk];
-                ssi = p->ssi[jj + kk];
+                snprintf(out->error, sizeof out->error,
+                    "parser read %d observations for %s, but %d types are in effect",
+                    p->n_obs[p->sats[ii].system & 31], p_sv->id, n_fields);
+                errmsg = out->error;
+                goto fail_errmsg;
+            }
+            if (n_fields < p_sys->n_obs)
+            {
+                /* Header codes no longer in effect are blank. */
+                for (kk = 0; kk < p_sys->n_obs; ++kk)
+                {
+                    if (p_sv->start[kk] >= 0)
+                    {
+                        ofs = p_sv->start[kk] + p_sv->obs_used;
+                        out->obs[ofs] = INT64_MIN;
+                        out->lli[ofs] = ' ';
+                        out->ssi[ofs] = ' ';
+                    }
+                }
+            }
+            for (ll = 0; ll < n_fields; ++ll)
+            {
+                kk = layout.field[sys_id & 31][ll];
+                obs = p->obs[jj + ll];
+                lli = p->lli[jj + ll];
+                ssi = p->ssi[jj + ll];
 
                 if (obs < RINEX_MIN_OBS && (lli != ' ' || ssi != ' '))
                 {
@@ -909,10 +1132,12 @@ const char *rinex_load(struct rinex_stream *stream, struct rinex_data *out)
     }
 
     /* Clean up and exit. */
+    rinex_layout_free(&layout);
     p->destroy(p);
     return NULL;
 
 fail_errmsg:
+    rinex_layout_free(&layout);
     free_rinex_data(out);
     p->destroy(p);
     return errmsg;

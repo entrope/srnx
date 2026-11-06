@@ -7,6 +7,7 @@
 #include "rinex/srnx.h"
 
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -383,18 +384,20 @@ static void emit_v34_epoch_header(
 static void emit_v2_observations(
     FILE *out,
     const struct rinex_data *data,
+    const struct rinex_layout *layout,
     const struct active_sat *as
 )
 {
     char line[5 * 16 + 1];
-    int n_obs = as->sys->n_obs;
-    int code, slot;
+    int sys = (int)(as->sys - data->sys);
+    int n_fields = layout->n_fields[sys];
+    int field, slot;
 
-    for (code = 0; code < n_obs; )
+    for (field = 0; field < n_fields; )
     {
-        for (slot = 0; slot < 5 && code < n_obs; ++slot, ++code)
+        for (slot = 0; slot < 5 && field < n_fields; ++slot, ++field)
         {
-            format_one_obs(line + slot*16, data, as, code);
+            format_one_obs(line + slot*16, data, as, layout->field[sys][field]);
         }
         write_rtrim(out, line, slot*16);
     }
@@ -406,20 +409,22 @@ static void emit_v2_observations(
 static void emit_v34_observations(
     FILE *out,
     const struct rinex_data *data,
+    const struct rinex_layout *layout,
     const struct active_sat *as,
     char *line_buf
 )
 {
-    int n_obs = as->sys->n_obs;
+    int sys = (int)(as->sys - data->sys);
+    int n_fields = layout->n_fields[sys];
     char *line = line_buf;  /* already large enough */
-    int code;
+    int field;
     size_t len;
 
     memcpy(line, as->sv->id, 3);
     len = 3;
-    for (code = 0; code < n_obs; ++code)
+    for (field = 0; field < n_fields; ++field)
     {
-        format_one_obs(line + len, data, as, code);
+        format_one_obs(line + len, data, as, layout->field[sys][field]);
         len += 16;
     }
     write_rtrim(out, line, len);
@@ -440,36 +445,62 @@ static void emit_header(const struct rinex_data *data, FILE *out)
 /* ---- Special events (EVTF chunks) ---- */
 
 /** Emit any events that fire before observation epoch \a ep_idx,
- * advancing \a *cursor past them.
+ * advancing \a *cursor past them, and apply any observation type records
+ * they hold to \a layout.  Returns 0, or -1 (after reporting the problem)
+ * if an event's observation types are invalid.
  */
-static void emit_events_at(
+static int emit_events_at(
     FILE *out,
-    const struct rinex_event *events,
-    int n_events,
+    const struct rinex_data *data,
+    struct rinex_layout *layout,
     int *cursor,
     int ep_idx
 )
 {
-    while (*cursor < n_events && events[*cursor].epoch_index <= ep_idx)
+    const struct rinex_event *events = data->event;
+    int flag_col = (data->rinex_version == 2) ? 28 : 31;
+
+    while (*cursor < data->event_used && events[*cursor].epoch_index <= ep_idx)
     {
-        fwrite(events[*cursor].text, 1, events[*cursor].text_len, out);
+        const struct rinex_event *ev = &events[*cursor];
+
+        fwrite(ev->text, 1, ev->text_len, out);
         ++*cursor;
+        if (ev->text_len > flag_col && ev->text[flag_col] >= '2'
+            && ev->text[flag_col] <= '5'
+            && rinex_layout_event(layout, data, ev->text, ev->text_len))
+        {
+            fprintf(stderr, "Invalid special event: %s\n", layout->error);
+            return -1;
+        }
     }
+    return 0;
 }
 
 /* ---- Converter entry point ---- */
 
-/** Convert a loaded SRNX file to RINEX text on the given stream. */
-static void convert(const struct rinex_data *data, FILE *out)
+/** Convert a loaded SRNX file to RINEX text on the given stream.
+ * Returns 0 on success, or -1 after reporting a failure.
+ */
+static int convert(const struct rinex_data *data, FILE *out)
 {
+    struct rinex_layout layout;
     struct sat_cursor *cursors;
     struct active_sat *active;
+    const char *err;
     int evt_cursor = 0;
     int n_total_sv, ep_idx, ii;
-    int max_n_obs = 0;
+    int max_n_obs = 0, result = 0;
     char *line_buf = NULL;
 
     emit_header(data, out);
+
+    err = rinex_layout_init(&layout, data);
+    if (err)
+    {
+        fprintf(stderr, "%s\n", err);
+        return -1;
+    }
 
     n_total_sv = compute_total_sv(data);
     cursors = (n_total_sv > 0) ? calloc((size_t)n_total_sv, sizeof *cursors) : NULL;
@@ -479,7 +510,8 @@ static void convert(const struct rinex_data *data, FILE *out)
         fprintf(stderr, "Out of memory\n");
         free(cursors);
         free(active);
-        return;
+        rinex_layout_free(&layout);
+        return -1;
     }
 
     if (data->rinex_version != 2)
@@ -496,7 +528,8 @@ static void convert(const struct rinex_data *data, FILE *out)
                 fprintf(stderr, "Out of memory\n");
                 free(cursors);
                 free(active);
-                return;
+                rinex_layout_free(&layout);
+                return -1;
             }
         }
     }
@@ -506,8 +539,11 @@ static void convert(const struct rinex_data *data, FILE *out)
         const struct rinex_epoch *ep = &data->epoch[ep_idx];
         int n_active;
 
-        emit_events_at(out, data->event, data->event_used,
-            &evt_cursor, ep_idx);
+        if (emit_events_at(out, data, &layout, &evt_cursor, ep_idx))
+        {
+            result = -1;
+            break;
+        }
 
         n_active = (n_total_sv > 0)
             ? collect_active_sats(data, ep_idx, cursors, active) : 0;
@@ -520,23 +556,21 @@ static void convert(const struct rinex_data *data, FILE *out)
         for (ii = 0; ii < n_active; ++ii)
         {
             if (data->rinex_version == 2)
-                emit_v2_observations(out, data, &active[ii]);
+                emit_v2_observations(out, data, &layout, &active[ii]);
             else
-                emit_v34_observations(out, data, &active[ii], line_buf);
+                emit_v34_observations(out, data, &layout, &active[ii], line_buf);
         }
     }
 
     /* Trailing events with epoch_index >= epoch_used. */
-    while (evt_cursor < data->event_used)
-    {
-        fwrite(data->event[evt_cursor].text, 1,
-            data->event[evt_cursor].text_len, out);
-        ++evt_cursor;
-    }
+    if (!result && emit_events_at(out, data, &layout, &evt_cursor, INT_MAX))
+        result = -1;
 
     free(cursors);
     free(active);
     free(line_buf);
+    rinex_layout_free(&layout);
+    return result;
 }
 
 /* ---- Filename helpers ---- */
@@ -606,6 +640,7 @@ int main(int argc, char *argv[])
     char *output_name;
     struct rinex_data data;
     FILE *out;
+    int status;
 
     /* Parse positional arguments: <input.srnx> [output.rnx] */
     if (argc == 2 && !strcmp(argv[1], "--help"))
@@ -656,12 +691,12 @@ int main(int argc, char *argv[])
     }
 
     /* Convert SRNX data to RINEX text. */
-    convert(&data, out);
+    status = convert(&data, out) ? EXIT_FAILURE : EXIT_SUCCESS;
 
     /* Clean up. */
-    if (out != stdout)
-        fclose(out);
+    if (out != stdout && fclose(out))
+        status = EXIT_FAILURE;
     free_rinex_data(&data);
     free(output_name);
-    return EXIT_SUCCESS;
+    return status;
 }

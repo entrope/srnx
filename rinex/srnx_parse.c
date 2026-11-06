@@ -129,6 +129,21 @@ struct srnx_v1_parser
      */
     struct rinex_parser *records;
 
+    /** codes holds the RHDR header and its observation codes (and nothing
+     * else), for #layout.
+     */
+    struct rinex_data codes;
+
+    /** layout says which header codes the fields of each record hold,
+     * as changed by EVTF special events read so far.
+     */
+    struct rinex_layout layout;
+
+    /** slot[sys & 31][ii] is the field that holds header code \a ii in
+     * #layout, or -1 if no field does.
+     */
+    short *slot[32];
+
     /** own_stream is a stream created by rinex_open() (to decompress
      * the file), destroyed along with this parser.
      */
@@ -449,6 +464,33 @@ static int srnx_v1_load_sats(struct srnx_v1_parser *p)
     return RINEX_SUCCESS;
 }
 
+/** Applies any observation type records in the special event \a ev to
+ * #layout, #slot and #base.n_obs, so the records after it hold the codes
+ * the event lists, in its order.
+ */
+static rinex_error_t srnx_v1_apply_layout(struct srnx_v1_parser *p,
+    const struct rinex_event *ev)
+{
+    int ii, jj;
+
+    if (rinex_layout_event(&p->layout, &p->codes, ev->text, ev->text_len))
+    {
+        rnx_errorf(&p->base, "invalid EVTF: %s", p->layout.error);
+        return RINEX_ERR_BAD_FORMAT;
+    }
+    for (ii = 0; ii < 32; ++ii)
+    {
+        if (!p->slot[ii])
+            continue;
+        p->base.n_obs[ii] = (unsigned char)p->layout.n_fields[ii];
+        for (jj = 0; jj < p->codes.sys[ii].n_obs; ++jj)
+            p->slot[ii][jj] = -1;
+        for (jj = 0; jj < p->layout.n_fields[ii]; ++jj)
+            p->slot[ii][p->layout.field[ii][jj]] = jj;
+    }
+    return RINEX_SUCCESS;
+}
+
 /** Decode an observation-shaped EVTF using the ordinary RINEX parser.
  * Its observations are returned for this read only, without consuming any
  * EPOC entry or advancing the column readers. */
@@ -476,6 +518,8 @@ static rinex_error_t srnx_v1_read_observation_event(struct srnx_v1_parser *p,
     }
     event = p->records;
 
+    /* The record has the fields in effect where it occurs. */
+    memcpy(event->n_obs, p->base.n_obs, sizeof event->n_obs);
     result = rinex_parse_record(event, ev->text, ev->text_len);
     if (result != RINEX_SUCCESS)
     {
@@ -503,7 +547,8 @@ static rinex_error_t srnx_v1_read_observation_event(struct srnx_v1_parser *p,
 static rinex_error_t srnx_v1_read(struct rinex_parser *p_)
 {
     struct srnx_v1_parser *p = (struct srnx_v1_parser *)p_;
-    int ii, jj, base;
+    int ii, jj, base, n_fields;
+    const short *slot;
     rinex_error_t err;
 
     /* Any pending special events fire (in order) before the epoch they
@@ -526,6 +571,9 @@ static rinex_error_t srnx_v1_read(struct rinex_parser *p_)
         }
         else
         {
+            err = srnx_v1_apply_layout(p, ev);
+            if (err != RINEX_SUCCESS)
+                return err;
             memset(&epoch, 0, sizeof epoch);
             res = (p->rinex_version == 2)
                 ? srnx_v1_parse_event_v2(&epoch, ev->text)
@@ -603,10 +651,12 @@ static rinex_error_t srnx_v1_read(struct rinex_parser *p_)
         if (!present)
             continue;
 
+        n_fields = p->layout.n_fields[sv->sys_id & 31];
+        slot = p->slot[sv->sys_id & 31];
         err = srnx_v1_ensure_sats(p, p_->epoch.n_sats + 1);
         if (err != RINEX_SUCCESS)
             return err;
-        err = srnx_v1_ensure_obs(p, base + sv->n_obs);
+        err = srnx_v1_ensure_obs(p, base + n_fields);
         if (err != RINEX_SUCCESS)
             return err;
 
@@ -615,6 +665,8 @@ static rinex_error_t srnx_v1_read(struct rinex_parser *p_)
         out_sv->number = (unsigned char)(sv->svn + 1);
         out_sv->obs_0 = (unsigned short)base;
 
+        /* Read every header code's value, so each reader stays in step,
+         * and put it in the field (if any) that holds that code now. */
         for (jj = 0; jj < sv->n_obs; ++jj)
         {
             int64_t value;
@@ -643,13 +695,23 @@ static rinex_error_t srnx_v1_read(struct rinex_parser *p_)
                 ssi = ' ';
             }
 
-            p_->obs[base + jj] = value;
-            p_->lli[base + jj] = lli;
-            p_->ssi[base + jj] = ssi;
+            if (slot[jj] < 0)
+            {
+                if (value != INT64_MIN)
+                {
+                    rnx_errorf(p_, "%.3s has a value for code %d, which is not in effect",
+                        sv->name.name, jj);
+                    return RINEX_ERR_BAD_FORMAT;
+                }
+                continue;
+            }
+            p_->obs[base + slot[jj]] = value;
+            p_->lli[base + slot[jj]] = lli;
+            p_->ssi[base + slot[jj]] = ssi;
         }
 
         ++sv->value_idx;
-        base += sv->n_obs;
+        base += n_fields;
         ++p_->epoch.n_sats;
     }
 
@@ -686,6 +748,10 @@ static void srnx_v1_destroy(struct rinex_parser *p_)
     srnx_close(p->srnx);
     if (p->records)
         p->records->destroy(p->records);
+    rinex_layout_free(&p->layout);
+    for (ii = 0; ii < 32; ++ii)
+        free(p->slot[ii]);
+    free_rinex_data(&p->codes);
 
     /* Unlike srnx->data (an SRNX-owned mmap), #base.stream is owned by
      * the caller of rinex_open(), exactly as for the text/CRX parsers;
@@ -704,10 +770,10 @@ const char *srnx_open_parser(
 )
 {
     struct srnx_v1_parser *p;
-    const char *rhdr;
+    const char *rhdr, *err;
     size_t rhdr_len, n_epochs;
     char *buf, *end;
-    int res;
+    int res, ii, jj;
 
     p = calloc(1, sizeof *p);
     if (!p)
@@ -741,6 +807,33 @@ const char *srnx_open_parser(
         return rnx_errorf(&p->base, "unrecognized RINEX version %.11s", buf);
 
     srnx_fill_n_obs(p->srnx, p->base.n_obs);
+
+    /* The observation codes, for records after a change of codes. */
+    buf = malloc(rhdr_len);
+    if (!buf)
+        return rnx_errorf(&p->base, "allocation failed for file header");
+    memcpy(buf, rhdr, rhdr_len);
+    p->codes.file_header = buf;
+    p->codes.file_header_len = (int)rhdr_len;
+    p->codes.rinex_version = p->rinex_version;
+    err = rnx_data_init_cons(&p->codes);
+    if (!err)
+        err = rinex_layout_init(&p->layout, &p->codes);
+    if (err)
+        return rnx_errorf(&p->base, "invalid RHDR: %s", err);
+    for (ii = 0; ii < 32; ++ii)
+    {
+        if (p->codes.sys[ii].n_obs <= 0)
+            continue;
+        if (p->codes.sys[ii].n_obs != p->base.n_obs[ii])
+            return rnx_errorf(&p->base, "RHDR lists %d codes for system %d, but SRNX has %d",
+                p->codes.sys[ii].n_obs, ii, p->base.n_obs[ii]);
+        p->slot[ii] = malloc((size_t)p->codes.sys[ii].n_obs * sizeof *p->slot[ii]);
+        if (!p->slot[ii])
+            return rnx_errorf(&p->base, "allocation failed for observation slots");
+        for (jj = 0; jj < p->codes.sys[ii].n_obs; ++jj)
+            p->slot[ii][jj] = jj;
+    }
 
     res = srnx_get_epochs(p->srnx, &p->epochs, &n_epochs);
     if (res)

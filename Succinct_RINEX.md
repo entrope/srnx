@@ -187,6 +187,27 @@ increment this index.
 
 As in the `RHDR` chunk, each newline is represented as a single LF.
 
+#### <a name="evtf-types"></a>Changes of observation types
+
+A special event record (epoch flag 2 through 5) may hold a
+`# / TYPES OF OBSERV` (RINEX 2) or `SYS / # / OBS TYPES` (RINEX 3 and
+4) record, which changes the observation codes, and their order, in the
+observation records that follow it in the RINEX file.
+As in CRX2RNX, such a record is one that has a count in its first six
+columns (RINEX 2) or a satellite system in its first column (RINEX 3
+and 4); it replaces the codes of every system (RINEX 2) or of that
+system (RINEX 3 and 4), and any continuation lines follow it.
+
+`SATE`, `SOCD` and `SOC2` always refer to observation codes by their
+index in `RHDR`, so every code listed by such a record MUST be one of
+`RHDR`'s codes for the system, and no code may be listed twice.
+An observation of a code that is not listed is absent.
+Flag-1 and flag-6 records in `EVTF` hold their fields in the order in
+effect where they occur.
+A reader that writes RINEX observation records (including those it
+decodes from `EVTF`) MUST apply these records, in file order, and write
+the codes in effect for each record.
+
 ### <a name="epoc"></a>EPOC: Epoch records
 
 The `EPOC` payload consists of a ULEB128 count of flag-0 epochs, epoch
