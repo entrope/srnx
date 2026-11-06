@@ -451,7 +451,9 @@ The mode value is `(s << 2) | k`:
 
 - `s` selects the SSI reference: zero means there is none, and a
   nonzero value `j + 1` names reference `j`, which MUST be a
-  signal-strength (`S`) observation code.
+  signal-strength (`S`) observation code other than this chunk's.
+  (Readers MAY accept a chunk that is its own SSI reference, which
+  `rnx2srnx` wrote before this was stated.)
 - `k` is the predictor kind (0, 1 or 2) described
   [below](#soc2-predictor).
   The value 3 means a ULEB128 predictor kind follows the mode value;

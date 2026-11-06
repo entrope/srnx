@@ -89,7 +89,8 @@ static void write_rinex(void)
             field(out, range * f1 / c + 1000.0 * (ss + 1), l1_present,
                 (char)('0' + (int)(s1 / 6)));
             field(out, -rate * f1 / c + 0.02 * noise(&rng), 1, ' ');
-            field(out, s1, 1, ' ');
+            /* S1C has SSIs, but must not be its own SSI reference. */
+            field(out, s1, 1, (char)('0' + (int)(s1 / 6)));
             field(out, range + 0.4 * noise(&rng), 1, ' ');
             field(out, range * f2 / c - 2000.0 * (ss + 1), 1,
                 (char)('0' + (int)(s2 / 6)));
@@ -232,10 +233,11 @@ static int list_chunks(const unsigned char *buf, size_t len, const char *fourcc,
 
 static void check_modes(void)
 {
+    static const char codes[] = "C1C L1C D1C S1C C2W L2W D2W S2W";
     struct chunk_info chunks[64];
     unsigned char *buf;
     size_t len;
-    int n, ii, kinds[4] = {0, 0, 0, 0}, ssi_refs = 0;
+    int n, ii, kinds[4] = {0, 0, 0, 0}, ssi_refs = 0, self_refs = 0;
 
     buf = read_file(raw_path, &len);
     ok(buf != NULL, "read digest-free SOC2 file");
@@ -247,16 +249,19 @@ static void check_modes(void)
     for (ii = 0; ii < n; ++ii)
     {
         const unsigned char *pp = buf + chunks[ii].payload + 8;
+        const char *code = strstr(codes, (const char *)buf + chunks[ii].payload + 4);
         uint64_t mode;
         uleb(&pp);              /* count - 1 */
         pp += uleb(&pp);        /* LLIs */
         mode = uleb(&pp);
         kinds[mode & 3]++;
         ssi_refs += (mode >> 2) != 0;
+        self_refs += code && (mode >> 2) == (uint64_t)(code - codes) / 4 + 1;
     }
     ok(kinds[1] > 0, "value predictors used (%d chunks)", kinds[1]);
     ok(kinds[2] > 0, "rate predictors used (%d chunks)", kinds[2]);
     ok(ssi_refs > 0, "SSI references used (%d chunks)", ssi_refs);
+    ok(self_refs == 0, "no chunk is its own SSI reference (%d are)", self_refs);
     free(buf);
 }
 

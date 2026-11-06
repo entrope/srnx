@@ -1021,17 +1021,21 @@ static int soc2_estimate_glo_chan(const int64_t *code, const int64_t *phase,
 
 /** Index of the observation of type \a type on the band of \a code,
  * preferring the same tracking attribute, else the most-present one;
- * -1 if none. */
+ * never observation \a skip (a signal cannot reference itself); -1 if
+ * none. */
 static int soc2_same_band(const struct rinex_system_data *p_sys,
     const struct rinex_satellite_data *sv, const int *present, char type,
-    const char *code)
+    const char *code, int skip)
 {
     int jj, best = -1;
     for (jj = 0; jj < p_sys->n_obs; ++jj)
     {
         const char *oc = p_sys->obs[jj];
-        if (oc[0] != type || oc[1] != code[1] || sv->start[jj] < 0)
+        if (jj == skip || oc[0] != type || oc[1] != code[1]
+            || sv->start[jj] < 0)
+        {
             continue;
+        }
         if (oc[2] == code[2])
             return jj;
         if (best < 0 || present[jj] > present[best])
@@ -1127,10 +1131,10 @@ static int soc2_plan_sv(const struct rinex_data *data,
         plans[jj].s_ref = -1;
         if (sv->start[jj] < 0)
             continue;
-        plans[jj].s_ref = soc2_same_band(p_sys, sv, present, 'S', code);
+        plans[jj].s_ref = soc2_same_band(p_sys, sv, present, 'S', code, jj);
 
         f_tgt = soc2_freq_hz(sys, code[1], glo_chan);
-        src = soc2_same_band(p_sys, sv, present, 'L', code);
+        src = soc2_same_band(p_sys, sv, present, 'L', code, jj);
         if (src < 0 || !soc2_freq_hz(sys, p_sys->obs[src][1], glo_chan))
             src = ref;
         if (ref < 0 || !f_tgt)
