@@ -17,6 +17,22 @@
 
 static const char blank[] = "                ";
 
+/** Reports that observation \a jj (from zero) of satellite \a sv_name,
+ * whose field starts at \a field, could not be parsed.
+ */
+static void bad_observation(struct rinex_parser *p, const char *sv_name,
+    int jj, const char *field)
+{
+    int len;
+
+    for (len = 0; len < 16 && field[len] != '\n'; ++len)
+    {
+        /* no operation */
+    }
+    rnx_errorf(p, "failed to parse observation %d of %.3s: '%.*s'",
+        jj + 1, sv_name, len, field);
+}
+
 #if !defined(SIMD_PARSE_INTRO)
 # define SIMD_PARSE_INTRO
 #endif
@@ -96,10 +112,12 @@ SIMD_FN(rinex_error_t, read_v2_observations)(
             }
             else
             {
+                const char *field = obs;
+
                 SIMD_PARSE_OBS;
                 if (!obs)
                 {
-                    rnx_errorf(&p->base, "failed to parse observations");
+                    bad_observation(&p->base, sv_name, jj, field);
                     return RINEX_ERR_BAD_FORMAT;
                 }
             }
@@ -142,6 +160,12 @@ SIMD_FN(rinex_error_t, read_v34_observations)(
         obs += 3;
 
         /* Validate and save satellite information. */
+        if (*sv_name == '>')
+        {
+            rnx_errorf(&p->base, "epoch record ends after %d of its %d satellites",
+                ii, p->base.epoch.n_sats);
+            return RINEX_ERR_BAD_FORMAT;
+        }
         if (rnx_parse_satid(&p->base, &sys, &num, sv_name))
         {
             return RINEX_ERR_BAD_FORMAT;
@@ -183,15 +207,23 @@ SIMD_FN(rinex_error_t, read_v34_observations)(
                 continue;
             }
 
+            const char *field = obs;
+
             SIMD_PARSE_OBS;
 
             if (!obs)
             {
-                rnx_errorf(&p->base, "failed to parse observations");
+                bad_observation(&p->base, sv_name, jj, field);
                 return RINEX_ERR_BAD_FORMAT;
             }
         }
 
+        if (*obs != '\n' && n_obs == 0)
+        {
+            rnx_errorf(&p->base, "%.3s has observations, but its system has no SYS / # / OBS TYPES",
+                sv_name);
+            return RINEX_ERR_BAD_FORMAT;
+        }
         if (*obs != '\n')
         {
             rnx_errorf(&p->base, "trailing text after observations: %.*s",
