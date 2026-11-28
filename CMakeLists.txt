@@ -79,6 +79,9 @@ target_link_libraries(rinex_maxima rinex)
 add_executable(rinex-merge bin/rinex_merge.c)
 target_link_libraries(rinex-merge rinex)
 
+add_executable(rinex-repair bin/rinex_repair.c)
+target_link_libraries(rinex-repair rinex m)
+
 add_executable(rinex_n_obs bin/rinex_n_obs.c bin/driver.c)
 target_link_libraries(rinex_n_obs rinex)
 
@@ -176,6 +179,15 @@ target_compile_definitions(test_rinex_merge PRIVATE
 add_dependencies(test_rinex_merge rinex-merge test_fixtures)
 add_test(NAME rinex_merge COMMAND test_rinex_merge)
 set_property(TEST rinex_merge PROPERTY LABELS function)
+
+add_executable(test_rinex_repair test/test_rinex_repair.c)
+target_link_libraries(test_rinex_repair tap m)
+target_compile_definitions(test_rinex_repair PRIVATE
+    RINEX_REPAIR_PATH="$<TARGET_FILE:rinex-repair>"
+    RNX2SRNX_PATH="$<TARGET_FILE:rnx2srnx>")
+add_dependencies(test_rinex_repair rinex-repair rnx2srnx)
+add_test(NAME rinex_repair COMMAND test_rinex_repair)
+set_property(TEST rinex_repair PROPERTY LABELS function)
 
 add_executable(test_crlf test/test_crlf.c)
 target_link_libraries(test_crlf rinex tap)
