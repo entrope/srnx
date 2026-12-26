@@ -431,12 +431,15 @@ static void test_srnx(void)
         return;
 
     /* SOC2 (the default), SOCD and digest-free files all use EPO2. */
+    unlink(srnx_path);
     res = run("\"" RNX2SRNX_PATH "\" %s %s", ps_path, srnx_path);
     ok(res == 0, "rnx2srnx converts picosecond epochs");
     check_layout(srnx_path, 2, "EPO2", "SOC2 output");
+    unlink(socd_path);
     res = run("\"" RNX2SRNX_PATH "\" --socd %s %s", ps_path, socd_path);
     ok(res == 0, "rnx2srnx --socd converts picosecond epochs");
     check_layout(socd_path, 2, "EPO2", "SOCD output");
+    unlink(raw_path);
     res = run("\"" RNX2SRNX_PATH "\" --chunk-digest=0 --file-digest=0 %s %s",
         ps_path, raw_path);
     ok(res == 0, "rnx2srnx converts picosecond epochs without digests");
@@ -500,6 +503,7 @@ static void test_srnx(void)
     }
     write_file(plain_path, plain, strlen(plain));
     free(plain);
+    unlink(srnx_path);
     res = run("\"" RNX2SRNX_PATH "\" %s %s", plain_path, srnx_path);
     ok(res == 0, "rnx2srnx converts epochs without picoseconds");
     check_layout(srnx_path, 1, "EPOC", "output without picoseconds");
@@ -569,6 +573,7 @@ static void test_rate_predictor(void)
     ok(err == NULL, "load jittered picosecond epochs (%s)", err ? err : "ok");
     if (err)
         return;
+    unlink(raw_path);
     res = run("\"" RNX2SRNX_PATH "\" --chunk-digest=0 --file-digest=0 %s %s",
         rate_path, raw_path);
     ok(res == 0, "rnx2srnx converts jittered picosecond epochs");

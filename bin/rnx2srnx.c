@@ -3044,17 +3044,17 @@ out:
 /** Converts \a data, loaded from \a input_name by load_input(), to SRNX
  * in \a output_name, and frees it.
  *
- * \param[in] out_fd Descriptor already open on \a output_name, or -1
- *   to create it.  Either way, it is closed before returning.
+ * \a output_name must not exist yet.
+ *
  * \returns Zero on success, or EXIT_FAILURE on error.
  */
 static int rnx2srnx(const char input_name[], struct rinex_data *p_data,
-    const char output_name[], int out_fd)
+    const char output_name[])
 {
     struct rinex_data data = *p_data;
     struct mmbuf mm = { NULL, 0, 0 };
     struct rnx2srnx_scratch scratch;
-    int fd = out_fd;
+    int fd;
     size_t sdir_field_offset, epoc_offset, evtf_offset, sdir_offset;
     struct sdir_entry *sdir_entries = NULL;
     signed char glo_chan[100];
@@ -3062,16 +3062,17 @@ static int rnx2srnx(const char input_name[], struct rinex_data *p_data,
     int sys_idx, res, status = 0, epo2;
 
     scratch_init(&scratch);
-    g_output_name = output_name;
 
-    /* Open the output file now, before the work of encoding. */
-    if (fd < 0)
-        fd = open(output_name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    /* Create the output file now, before the work of encoding.  Only a
+     * file created here may be unlinked if something fails. */
+    fd = open(output_name, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd < 0)
     {
-        fprintf(stderr, "Unable to create %s\n", output_name);
+        fprintf(stderr, "Unable to create %s: %s\n", output_name,
+            strerror(errno));
         status = 1; goto done;
     }
+    g_output_name = output_name;
 
     /* GLONASS frequency channels for SOC2 predictors. */
     soc2_parse_glo_chan(data.file_header, data.file_header_len, glo_chan);
@@ -3300,9 +3301,10 @@ static void usage(FILE *out, const char *argv0)
         "          [--order-margin=<percent|off>] [--pred-margin=<percent|off>] [--check]\n"
         "          [--recompress] [--] <input.rnx|input.srnx|-> [output.srnx]\n"
         "'-' as input reads from stdin and requires an explicit output name.\n"
-        "An input.srnx is replaced by default.  SRNX input that is already the\n"
-        "  version that would be written (or newer) is left alone, with exit\n"
-        "  status %d, unless --recompress is given.\n"
+        "An existing output file is never overwritten.\n"
+        "SRNX input requires an explicit output name.  If it is already the\n"
+        "  version that would be written (or newer), nothing is written and\n"
+        "  the exit status is %d, unless --recompress is given.\n"
         "--socd writes revision 1.0 SOCD chunks instead of SOC2.\n"
         "--order-search chooses how SOC2 delta orders are searched (default: guess).\n"
         "--order-margin=<percent|off> and --pred-margin=<percent|off> (default: 5)\n"
@@ -3315,11 +3317,11 @@ int main(int argc, char *argv[])
 {
     const char *input_name = NULL;
     const char *output_arg = NULL;
-    char *output_name, *write_name;
+    char *output_name;
     struct rinex_data data;
-    struct stat in_st, out_st;
+    struct stat out_st;
     size_t name_len;
-    int ii, res, out_fd = -1, do_check = 0, opts_done = 0;
+    int ii, res, do_check = 0, opts_done = 0;
 
     for (ii = 1; ii < argc; ++ii)
     {
@@ -3403,7 +3405,10 @@ int main(int argc, char *argv[])
     if (output_name)
         ; /* Explicit output name. */
     else if (is_srnx_file_name(input_name, name_len))
-        output_name = strdup(input_name);
+    {
+        fprintf(stderr, "Output file name required for SRNX input\n");
+        return EXIT_FAILURE;
+    }
     else if (is_rinex_file_name(input_name, name_len))
     {
         output_name = malloc(name_len + 2);
@@ -3417,8 +3422,18 @@ int main(int argc, char *argv[])
         strcpy(output_name + name_len, ".srnx");
     }
 
-    /* Load the input first: SRNX input that is already current must
-     * be skipped before any output (even a temporary file) is created. */
+    /* Check for an existing output before loading the input, which may be
+     * slow.  (Creating the output checks again.) */
+    if (!lstat(output_name, &out_st))
+    {
+        fprintf(stderr, "%s already exists; not overwriting it\n",
+            output_name);
+        free(output_name);
+        return EXIT_FAILURE;
+    }
+
+    /* Load the input before creating the output, so that SRNX input that
+     * is already current is skipped without creating anything. */
     res = load_input(input_name, &data);
     if (res)
     {
@@ -3426,50 +3441,11 @@ int main(int argc, char *argv[])
         return res;
     }
 
-    /* Replacing the input (re-encoding SRNX in place) writes a new
-     * temporary file, with the input's permissions, and renames it over
-     * the input once it is complete and, with --check, verified. */
-    write_name = output_name;
-    if (strcmp(input_name, "-") != 0
-        && !stat(input_name, &in_st) && !stat(output_name, &out_st)
-        && in_st.st_dev == out_st.st_dev && in_st.st_ino == out_st.st_ino)
-    {
-        size_t len = strlen(output_name) + 8;
-        write_name = malloc(len);
-        snprintf(write_name, len, "%s.XXXXXX", output_name);
-        out_fd = mkstemp(write_name);
-        if (out_fd < 0 || fchmod(out_fd, in_st.st_mode & 07777) != 0)
-        {
-            fprintf(stderr, "Unable to create a temporary file for %s: %s\n",
-                output_name, strerror(errno));
-            if (out_fd >= 0)
-            {
-                close(out_fd);
-                unlink(write_name);
-            }
-            free(write_name);
-            free(output_name);
-            free_rinex_data(&data);
-            return EXIT_FAILURE;
-        }
-    }
-
-    res = rnx2srnx(input_name, &data, write_name, out_fd);
+    res = rnx2srnx(input_name, &data, output_name);
     if (res == 0 && do_check && strcmp(input_name, "-") != 0
-        && run_check(input_name, write_name))
+        && run_check(input_name, output_name))
         res = EXIT_FAILURE;
-    if (res == 0 && write_name != output_name
-        && rename(write_name, output_name) != 0)
-    {
-        fprintf(stderr, "Unable to rename %s to %s: %s\n", write_name,
-            output_name, strerror(errno));
-        res = EXIT_FAILURE;
-    }
-    if (res != 0 && write_name != output_name)
-        unlink(write_name);
 
-    if (write_name != output_name)
-        free(write_name);
     free(output_name);
     return res ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -233,6 +233,7 @@ static void roundtrip(const char *input, int expected_epochs, int expected_event
     struct rinex_data data;
     char cmd[2048];
     int result;
+    remove(srnx);
     snprintf(cmd, sizeof cmd, "\"%s\" %s %s %s", RNX2SRNX_PATH, g_convert_args,
         input, srnx);
     result = system(cmd);
@@ -263,6 +264,7 @@ static void roundtrip(const char *input, int expected_epochs, int expected_event
     ok(system(cmd) == 0, "search accepts exceptional epochs");
     if (expected_epochs == 0)
     {
+        remove(srnx);
         snprintf(cmd, sizeof cmd, "\"%s\" %s - %s <%s", RNX2SRNX_PATH,
             g_convert_args, srnx, input);
         ok(system(cmd) == 0, "event-only input also converts through stdin");

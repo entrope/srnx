@@ -58,9 +58,16 @@ func reencode(tool string, args []string, path string) result {
 	res.oldSize = info.Size()
 
 	// "--" keeps a path that starts with '-' from looking like an option.
-	// Naming path as the output too makes rnx2srnx replace it, even when
-	// it would not derive that output name itself (as for ".srnx").
-	cmd := exec.Command(tool, append(append(append([]string{}, args...), "--"), path, path)...)
+	// rnx2srnx never overwrites a file, so it writes to a new directory
+	// next to path, and the result is renamed over path once it is complete.
+	tempDir, err := os.MkdirTemp(filepath.Dir(path), ".srnx_upgrade-")
+	if err != nil {
+		log.Print(err)
+		return res
+	}
+	defer os.RemoveAll(tempDir)
+	tempPath := filepath.Join(tempDir, "output")
+	cmd := exec.Command(tool, append(append(append([]string{}, args...), "--"), path, tempPath)...)
 	var output strings.Builder
 	cmd.Stdout = &output // with --check, rnxcmp reports differences here
 	cmd.Stderr = &output
@@ -69,7 +76,13 @@ func reencode(tool string, args []string, path string) result {
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
-		if info, err = os.Stat(path); err != nil {
+		if err = os.Chmod(tempPath, info.Mode().Perm()); err == nil {
+			err = os.Rename(tempPath, path)
+		}
+		if err == nil {
+			info, err = os.Stat(path)
+		}
+		if err != nil {
 			log.Print(err)
 			return res
 		}

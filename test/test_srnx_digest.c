@@ -32,6 +32,7 @@ static int run_rnx2srnx(int chunk_id, int file_id, const char *out)
     char cmd[1024];
     int res;
 
+    remove(out);
     snprintf(cmd, sizeof cmd,
         "%s --chunk-digest=%d --file-digest=%d %s %s",
         RNX2SRNX_PATH, chunk_id, file_id, FIXTURE_PATH, out);

@@ -59,6 +59,7 @@ int main(int argc, char *argv[])
     const char *err;
     int res, ii, epoch_no;
 
+    remove(srnx_path);
     /* An optional argument passes extra options (such as --socd) to rnx2srnx. */
     snprintf(cmd, sizeof cmd, "%s %s %s %s", RNX2SRNX_PATH,
         argc > 1 ? argv[1] : "", FIXTURE_PATH, srnx_path);

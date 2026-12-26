@@ -480,6 +480,7 @@ static void test_srnx(void)
     unsigned int len, ii, jj;
     long before, after;
 
+    remove(srnx_path);
     snprintf(cmd, sizeof cmd, "%s '%s' '%s'", RNX2SRNX_PATH, FIXTURE_PATH,
         srnx_path);
     if (system(cmd) || compress_file("gzip -c", srnx_path, srnx_gz))

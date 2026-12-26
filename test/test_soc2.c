@@ -105,6 +105,7 @@ static void write_rinex(void)
 static int convert(const char *args, const char *output)
 {
     char cmd[1024];
+    remove(output);
     snprintf(cmd, sizeof cmd, "\"%s\" %s %s %s", RNX2SRNX_PATH, args,
         rnx_path, output);
     return system(cmd);

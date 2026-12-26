@@ -551,6 +551,7 @@ static int converts(const char *path)
     char cmd[1024];
     int res;
 
+    remove("tr_out.srnx");
     snprintf(cmd, sizeof cmd, "%s %s tr_out.srnx >/dev/null 2>&1",
         RNX2SRNX_PATH, path);
     res = system(cmd);

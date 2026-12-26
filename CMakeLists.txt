@@ -310,3 +310,13 @@ set_property(TEST zero_obs PROPERTY LABELS function)
 add_test(NAME zero_obs_std COMMAND test_zero_obs)
 set_property(TEST zero_obs_std PROPERTY LABELS function)
 set_property(TEST zero_obs_std PROPERTY ENVIRONMENT "RINEX_SIMD=std")
+
+# Run each test in its own directory.  Tests write temporary files with
+# fixed names, and some programs are run by more than one test, so this
+# lets ctest -j run them at the same time.  Keep this after every add_test().
+get_property(all_tests DIRECTORY PROPERTY TESTS)
+foreach(test_name IN LISTS all_tests)
+    set(test_dir "${CMAKE_CURRENT_BINARY_DIR}/test_dirs/${test_name}")
+    file(MAKE_DIRECTORY "${test_dir}")
+    set_property(TEST ${test_name} PROPERTY WORKING_DIRECTORY "${test_dir}")
+endforeach()

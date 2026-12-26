@@ -195,12 +195,14 @@ split Golomb-Rice blocks.  Referenced chunks are written before the
 chunks that use them.  `--socd` writes revision 1.0 `SOCD` chunks
 instead, for readers that do not support revision 1.1.
 
-SRNX input (plain, compressed or on stdin) is re-encoded if it is older
-than the version being written; an `input.srnx` is replaced in place by
-default (through a temporary file with the input's permissions, renamed
-only after any `--check` passes).  Input that is already that version or
-newer, including versions this library cannot decode, is left alone and
-`rnx2srnx` exits with status 2, so bulk conversions can treat it as
+`rnx2srnx` never overwrites an existing file; it fails if the output
+file already exists.
+
+SRNX input (plain, compressed or on stdin) is re-encoded to a new file,
+which must be named explicitly for an `input.srnx`, if it is older than
+the version being written.  If the input is already that version or
+newer, including versions this library cannot decode, nothing is written
+and `rnx2srnx` exits with status 2, so bulk conversions can treat it as
 done rather than failed.  `--recompress` re-encodes it anyway, for
 example to apply different compression options.
 
@@ -276,6 +278,8 @@ objective is the total byte count over all the given corpora.
 `srnx_upgrade` (Go, in `cmd/srnx_upgrade/`) walks directory trees (default
 `.`) and re-encodes every `*.srnx` file in place with `rnx2srnx`, running
 `-j` conversions at a time (default: the number of hardware threads).
+Each file is replaced, keeping its permissions, only after its conversion
+(and any `--check`) succeeds.
 Files that `rnx2srnx` reports as already current (exit status 2) are
 counted, not treated as failures.  Symbolic links inside the trees are
 not followed or converted, though a directory named on the command line
