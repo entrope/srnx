@@ -1050,8 +1050,11 @@ static int soc2_build_seq(int64_t *seq, const int64_t *obs, int count,
     int64_t scale, const struct soc2_pred *pr, const int64_t *ref_vals,
     const int64_t *t7)
 {
+    struct rnx_predictor calc;
     int kk, coded = 0;
 
+    if (pr->kind != SRNX_PRED_NONE)
+        rnx_predictor_init(&calc, pr->num, pr->den, pr->ticks, scale);
     for (kk = 0; kk < count; ++kk)
     {
         int64_t pp = 0;
@@ -1064,7 +1067,7 @@ static int soc2_build_seq(int64_t *seq, const int64_t *obs, int count,
         }
         if (pr->kind == SRNX_PRED_VALUE && ref_vals[kk] != INT64_MIN)
         {
-            pp = rnx_rdiv128((__int128)ref_vals[kk] * pr->num, (__int128)pr->den);
+            pp = rnx_predict_value(&calc, ref_vals[kk]);
             avail = 1;
         }
         else if (pr->kind == SRNX_PRED_RATE)
@@ -1077,8 +1080,8 @@ static int soc2_build_seq(int64_t *seq, const int64_t *obs, int count,
                 int64_t dt = t7[bb] - t7[aa];
                 if (dt > 0 && (pr->max_span == 0 || (uint64_t)dt <= pr->max_span))
                 {
-                    avail = rnx_rate_predict(ref_vals[aa], ref_vals[bb], dt,
-                        pr->ticks, pr->num, pr->den, &pp);
+                    avail = rnx_predict_rate(&calc, ref_vals[aa],
+                        ref_vals[bb], dt, &pp);
                 }
             }
         }
@@ -1090,7 +1093,7 @@ static int soc2_build_seq(int64_t *seq, const int64_t *obs, int count,
         }
         else if (avail)
         {
-            seq[kk] = obs[kk] / scale - rnx_rdiv128(pp, scale);
+            seq[kk] = obs[kk] / scale - pp;
             coded++;
         }
         else

@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "rinex/rinex.h"
 #include "rinex/rinex_load.h"
@@ -99,7 +100,70 @@ static inline int64_t rnx_rdiv128(__int128 num, __int128 den)
     un = (unsigned __int128)(neg ? -num : num);
     ud = (unsigned __int128)den;
     qq = rnx_udiv128(un + ud / 2, ud);
-    return neg ? -(int64_t)qq : (int64_t)qq;
+    return (int64_t)(neg ? -qq : qq);
+}
+
+/** Largest denominator that struct rnx_ratio supports. */
+#define RNX_RATIO_MAX_DEN ((uint64_t)1 << 62)
+
+/** A ratio prepared by rnx_ratio_init() so that rnx_ratio_apply() can
+ * multiply many values by it without dividing. */
+struct rnx_ratio
+{
+    /** Integer part of the ratio's magnitude, modulo 2^64. */
+    uint64_t whole;
+
+    /** Fractional part, in units of 2^-128, rounded up. */
+    uint64_t frac_hi, frac_lo;
+
+    /** Rounding term, in units of 2^-64. */
+    uint64_t round;
+
+    /** All one bits if the ratio is negative, else zero. */
+    uint64_t neg;
+};
+
+/** Prepares \a rt to multiply by \a num / \a den, or by its negative if
+ * \a neg is nonzero.  \a den must be from 1 to RNX_RATIO_MAX_DEN.
+ */
+static inline void rnx_ratio_init(struct rnx_ratio *rt,
+    unsigned __int128 num, uint64_t den, int neg)
+{
+    unsigned __int128 part;
+
+    rt->whole = (uint64_t)(num / den);
+    part = (num % den) << 64;
+    rt->frac_hi = (uint64_t)(part / den);
+    part = (part % den) << 64;
+    rt->frac_lo = (uint64_t)(part / den);
+    if (part % den && ++rt->frac_lo == 0)
+        rt->frac_hi++;
+    part = (unsigned __int128)(den / 2) << 64;
+    rt->round = (uint64_t)((part + den - 1) / den) + 1;
+    rt->neg = neg ? UINT64_MAX : 0;
+}
+
+/** Computes \a val times a ratio, exactly as rnx_rdiv128() would: rounded
+ * to the nearest integer, with ties away from zero, modulo 2^64.
+ *
+ * The exact magnitude before rounding down is x = (|val| * num + den / 2)
+ * / den, a multiple of 1 / den.  What this rounds down instead is at
+ * least x, but by less than 2.5 * 2^-64: rounding the fraction up adds
+ * less than |val| * 2^-128 <= 2^-65, dropping the low product's low half
+ * subtracts less than 2^-64, and #round is from 1 to 2 units of 2^-64
+ * more than (den / 2) / den.  That is less than 1 / den, so it cannot
+ * reach the next integer.
+ */
+static inline int64_t rnx_ratio_apply(const struct rnx_ratio *rt, int64_t val)
+{
+    uint64_t neg = val < 0 ? UINT64_MAX : 0;
+    uint64_t mag = ((uint64_t)val ^ neg) - neg;
+    unsigned __int128 sum = (unsigned __int128)mag * rt->frac_hi
+        + (uint64_t)((unsigned __int128)mag * rt->frac_lo >> 64) + rt->round;
+    uint64_t res = mag * rt->whole + (uint64_t)(sum >> 64);
+
+    neg ^= rt->neg;
+    return (int64_t)((res ^ neg) - neg);
 }
 
 /** Days since 1970-01-01 of a proleptic Gregorian date. */
@@ -186,6 +250,206 @@ static inline int rnx_rate_predict(int64_t ra, int64_t rb, int64_t dt,
         return 0;
     }
     *p_pp = rnx_rdiv128(prod, (__int128)dt * den);
+    return 1;
+}
+
+/** Computes SOC2 predictions for one signal, preparing its ratios once.
+ * Initialize with rnx_predictor_init(). */
+struct rnx_predictor
+{
+    /** The predictor's ratio, from the SOC2 chunk; #den is positive. */
+    int64_t num;
+    uint64_t den;
+
+    /** For rate predictors, ticks per second of the epoch times. */
+    int64_t ticks;
+
+    /** The observation scale. */
+    int64_t scale;
+
+    /** Is #value usable? */
+    int fast_value;
+
+    /** #num / #den, for value predictors. */
+    struct rnx_ratio value;
+
+    /** Largest distance between reference values that is safe for
+     * rnx_predict_values() to multiply by a 64-bit fraction. */
+    uint64_t max_distance;
+
+    /** 1 / #scale. */
+    struct rnx_ratio unscale;
+
+    /** Time difference of the last rate prediction, or zero. */
+    int64_t last_dt;
+
+    /** Time difference for which #rate and #max_diff are set, or zero. */
+    int64_t rate_dt;
+
+    /** #ticks * #num / (#rate_dt * #den). */
+    struct rnx_ratio rate;
+
+    /** Largest magnitude of reference difference to multiply by #rate;
+     * others might not fit in the format's 128-bit numerator. */
+    uint64_t max_diff;
+};
+
+/** Initializes \a pp for the predictor ratio \a num / \a den, \a ticks
+ * ticks per second (only used by rate predictors) and \a scale. */
+static inline void rnx_predictor_init(struct rnx_predictor *pp,
+    int64_t num, uint64_t den, int64_t ticks, int64_t scale)
+{
+    uint64_t mag = num < 0 ? -(uint64_t)num : (uint64_t)num;
+
+    memset(pp, 0, sizeof *pp);
+    pp->num = num;
+    pp->den = den;
+    pp->ticks = ticks;
+    pp->scale = scale;
+    pp->fast_value = den <= RNX_RATIO_MAX_DEN;
+    if (pp->fast_value)
+    {
+        rnx_ratio_init(&pp->value, mag, den, num < 0);
+        pp->max_distance = UINT64_MAX / den - 3;
+    }
+    rnx_ratio_init(&pp->unscale, 1, (uint64_t)scale, 0);
+}
+
+/** Reduces prediction \a val to the observation's scale. */
+static inline int64_t rnx_predictor_unscale(const struct rnx_predictor *pp,
+    int64_t val)
+{
+    return pp->scale == 1 ? val : rnx_ratio_apply(&pp->unscale, val);
+}
+
+/** Predicts a (scaled) value from the reference value \a ref. */
+static inline int64_t rnx_predict_value(const struct rnx_predictor *pp,
+    int64_t ref)
+{
+    return rnx_predictor_unscale(pp, pp->fast_value
+        ? rnx_ratio_apply(&pp->value, ref)
+        : rnx_rdiv128((__int128)ref * pp->num, (__int128)pp->den));
+}
+
+/** Adds to each of \a vals[] the prediction, as from rnx_predict_value(),
+ * from the corresponding reference value in \a refs[].
+ *
+ * Reference values near each other are common, and then this multiplies
+ * only the magnitude nearest zero by the whole ratio, and the others'
+ * distances from it by the ratio with a 64-bit fraction.  The rounding
+ * argument is as for rnx_ratio_apply(): the first product is too large by
+ * less than 2.5 units of 2^-64, and a distance of D adds less than D
+ * units, so the results are exact if D + 2.5 <= 2^64 / den.
+ *
+ * \returns \a count, or the index of the first missing reference value;
+ *   \a vals[] is then only partly updated.
+ */
+static inline int rnx_predict_values(const struct rnx_predictor *pp,
+    int64_t *vals, const int64_t *refs, int count)
+{
+    int64_t min = INT64_MAX, max = INT64_MIN;
+    int ii;
+
+    for (ii = 0; ii < count; ++ii)
+    {
+        min = refs[ii] < min ? refs[ii] : min;
+        max = refs[ii] > max ? refs[ii] : max;
+    }
+
+    if (min != INT64_MIN && pp->scale == 1 && pp->num == 1 && pp->den == 1)
+    {
+        for (ii = 0; ii < count; ++ii)
+            vals[ii] = (int64_t)((uint64_t)vals[ii] + (uint64_t)refs[ii]);
+    }
+    else if (min != INT64_MIN && pp->fast_value && (min >= 0 || max <= 0)
+        && (uint64_t)max - (uint64_t)min <= pp->max_distance)
+    {
+        const struct rnx_ratio *rt = &pp->value;
+        const uint64_t whole = rt->whole;
+        const uint64_t frac = rt->frac_hi + (rt->frac_lo != 0);
+        const uint64_t flip = min >= 0 ? 0 : UINT64_MAX;
+        const uint64_t base = (uint64_t)(min >= 0 ? min : max) ^ flip;
+        const uint64_t mag = base - flip, neg = flip ^ rt->neg;
+        const unsigned __int128 sum = (unsigned __int128)mag * rt->frac_hi
+            + (uint64_t)((unsigned __int128)mag * rt->frac_lo >> 64) + rt->round;
+        const uint64_t first = mag * whole + (uint64_t)(sum >> 64);
+        const uint64_t first_frac = (uint64_t)sum;
+
+        for (ii = 0; ii < count; ++ii)
+        {
+            uint64_t dist = ((uint64_t)refs[ii] ^ flip) - base;
+            unsigned __int128 part = (unsigned __int128)dist * frac + first_frac;
+            uint64_t res = first + dist * whole + (uint64_t)(part >> 64);
+            res = (res ^ neg) - neg;
+            vals[ii] = (int64_t)((uint64_t)vals[ii]
+                + (uint64_t)rnx_predictor_unscale(pp, (int64_t)res));
+        }
+    }
+    else
+    {
+        for (ii = 0; ii < count; ++ii)
+        {
+            if (refs[ii] == INT64_MIN)
+                return ii;
+            vals[ii] = (int64_t)((uint64_t)vals[ii]
+                + (uint64_t)rnx_predict_value(pp, refs[ii]));
+        }
+    }
+    return count;
+}
+
+/** Prepares \a pp for rate predictions over \a dt ticks, if possible. */
+static inline void rnx_predictor_set_dt(struct rnx_predictor *pp, int64_t dt)
+{
+    uint64_t aa = (uint64_t)dt, bb = (uint64_t)pp->ticks, den;
+    uint64_t mag = pp->num < 0 ? -(uint64_t)pp->num : (uint64_t)pp->num;
+    unsigned __int128 num = (unsigned __int128)mag * (uint64_t)pp->ticks, lim;
+
+    /* Dividing by the greatest common divisor of the time difference and
+     * the tick rate usually leaves a small denominator. */
+    while (bb)
+    {
+        uint64_t rem = aa % bb;
+        aa = bb;
+        bb = rem;
+    }
+    if (__builtin_mul_overflow((uint64_t)dt / aa, pp->den, &den)
+        || den > RNX_RATIO_MAX_DEN)
+    {
+        return;
+    }
+    lim = num ? (((unsigned __int128)1 << 127) - 1) / num : INT64_MAX;
+    pp->max_diff = lim < INT64_MAX ? (uint64_t)lim : INT64_MAX;
+    rnx_ratio_init(&pp->rate, num / aa, den, pp->num < 0);
+    pp->rate_dt = dt;
+}
+
+/** Predicts a (scaled) value from the reference values \a ra and \a rb,
+ * which are \a dt ticks apart, into \a *p_val.  \a dt must be positive.
+ * \returns Nonzero if the prediction is available, or zero if the
+ *   numerator does not fit in 128 bits.
+ */
+static inline int rnx_predict_rate(struct rnx_predictor *pp,
+    int64_t ra, int64_t rb, int64_t dt, int64_t *p_val)
+{
+    int64_t diff, val;
+
+    /* Preparing a ratio takes several divisions, so wait until the time
+     * difference repeats. */
+    if (dt != pp->rate_dt && dt == pp->last_dt)
+        rnx_predictor_set_dt(pp, dt);
+    pp->last_dt = dt;
+
+    if (dt == pp->rate_dt && !__builtin_sub_overflow(rb, ra, &diff)
+        && (diff < 0 ? -(uint64_t)diff : (uint64_t)diff) <= pp->max_diff)
+    {
+        val = rnx_ratio_apply(&pp->rate, diff);
+    }
+    else if (!rnx_rate_predict(ra, rb, dt, pp->ticks, pp->num, pp->den, &val))
+    {
+        return 0;
+    }
+    *p_val = rnx_predictor_unscale(pp, val);
     return 1;
 }
 

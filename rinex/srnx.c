@@ -1663,39 +1663,36 @@ struct soc2_pred
     int stencil;
     uint64_t max_span;
 
-    /** Ticks per second of satellite epoch times (and #max_span). */
-    int64_t ticks;
+    /** Computes predictions, reduced to the observation's scale. */
+    struct rnx_predictor calc;
 };
 
 /** Computes the SOC2 prediction for satellite epoch \a kk.
  *
- * \param[in] pr Predictor (kind SRNX_PRED_VALUE or SRNX_PRED_RATE).
+ * \param[in,out] pr Predictor (kind SRNX_PRED_VALUE or SRNX_PRED_RATE).
  * \param[in] ref Reference values for all \a count satellite epochs.
- * \param[in] tt Satellite epoch times (in \a pr->ticks per second); used
+ * \param[in] tt Satellite epoch times (in \a pr->calc.ticks per second); used
  *   by rate predictors.
  * \param[in] count Number of satellite epochs.
  * \param[in] kk Satellite epoch to predict.
- * \param[in] scale Observation scale.
- * \param[out] p_q Receives the prediction reduced to \a scale.
+ * \param[out] p_q Receives the prediction reduced to the scale.
  * \returns Nonzero if a prediction is available at \a kk.
  */
 static inline int soc2_predict(
-    const struct soc2_pred *pr,
+    struct soc2_pred *pr,
     const int64_t *ref,
     const int64_t *tt,
     uint64_t count,
     uint64_t kk,
-    int64_t scale,
     int64_t *p_q
 )
 {
-    int64_t pp;
-
     if (pr->kind == SRNX_PRED_VALUE)
     {
         if (ref[kk] == INT64_MIN)
             return 0;
-        pp = rnx_rdiv128((__int128)ref[kk] * pr->num, (__int128)pr->den);
+        *p_q = rnx_predict_value(&pr->calc, ref[kk]);
+        return 1;
     }
     else
     {
@@ -1709,15 +1706,10 @@ static inline int soc2_predict(
         if (bb >= count || ref[aa] == INT64_MIN || ref[bb] == INT64_MIN)
             return 0;
         dt = tt[bb] - tt[aa];
-        if (dt <= 0 || (pr->max_span && (uint64_t)dt > pr->max_span)
-            || !rnx_rate_predict(ref[aa], ref[bb], dt, pr->ticks, pr->num,
-                pr->den, &pp))
-        {
+        if (dt <= 0 || (pr->max_span && (uint64_t)dt > pr->max_span))
             return 0;
-        }
+        return rnx_predict_rate(&pr->calc, ref[aa], ref[bb], dt, p_q);
     }
-    *p_q = scale == 1 ? pp : rnx_rdiv128(pp, scale);
-    return 1;
 }
 
 /** Advances an order-\a order delta decoder by last-level delta \a delta
@@ -2115,7 +2107,7 @@ static int soc2_decode_blocks(
     int order,
     int64_t *state,
     int64_t scale,
-    const struct soc2_pred *pr,
+    struct soc2_pred *pr,
     const int64_t *ref,
     const int64_t *t7
 )
@@ -2130,7 +2122,7 @@ static int soc2_decode_blocks(
         int64_t yy_ = soc2_undelta(state, order, (dd)); \
         if (pr->kind != SRNX_PRED_NONE) \
         { \
-            if (!soc2_predict(pr, ref, t7, n_values, kk, scale, &qq_pred)) \
+            if (!soc2_predict(pr, ref, t7, n_values, kk, &qq_pred)) \
                 goto no_prediction; \
             yy_ = (int64_t)((uint64_t)yy_ + (uint64_t)qq_pred); \
         } \
@@ -2168,7 +2160,7 @@ static int soc2_decode_blocks(
                 {
                     int64_t value = sleb128(&data);
                     if (data > end
-                        || soc2_predict(pr, ref, t7, n_values, kk, scale, &qq_pred))
+                        || soc2_predict(pr, ref, t7, n_values, kk, &qq_pred))
                         goto corrupt;
                     column[kk++] = (int64_t)((uint64_t)value * (uint64_t)scale);
                 }
@@ -2236,27 +2228,20 @@ static int soc2_decode_blocks(
             }
             else if (pr->kind == SRNX_PRED_VALUE)
             {
-                const int64_t *rv = ref + kk;
-                for (ii = 0; ii < mm; ++ii)
+                ii = rnx_predict_values(&pr->calc, rem, ref + kk, mm);
+                if (ii < mm)
                 {
-                    int64_t pp;
-                    if (rv[ii] == INT64_MIN)
-                    {
-                        kk += ii;
-                        goto no_prediction;
-                    }
-                    pp = rnx_rdiv128((__int128)rv[ii] * pr->num, (__int128)pr->den);
-                    if (scale != 1)
-                        pp = rnx_rdiv128(pp, scale);
-                    column[kk + ii] = (int64_t)(((uint64_t)rem[ii]
-                        + (uint64_t)pp) * (uint64_t)scale);
+                    kk += ii;
+                    goto no_prediction;
                 }
+                for (ii = 0; ii < mm; ++ii)
+                    column[kk + ii] = (int64_t)((uint64_t)rem[ii] * (uint64_t)scale);
             }
             else
             {
                 for (ii = 0; ii < mm; ++ii)
                 {
-                    if (!soc2_predict(pr, ref, t7, n_values, kk + ii, scale, &qq_pred))
+                    if (!soc2_predict(pr, ref, t7, n_values, kk + ii, &qq_pred))
                     {
                         kk += ii;
                         goto no_prediction;
@@ -2434,8 +2419,10 @@ static int soc2_open(
             res = srnx_satellite_times(srnx, name, n_values, &t7);
             if (res)
                 return res;
-            pr.ticks = srnx->epo2 ? RNX_TICKS_PER_SEC_E12 : RNX_TICKS_PER_SEC_E7;
         }
+        rnx_predictor_init(&pr.calc, pr.num, pr.den,
+            srnx->epo2 ? RNX_TICKS_PER_SEC_E12 : RNX_TICKS_PER_SEC_E7,
+            (int64_t)scale);
     }
 
     res = soc2_decode_blocks(srnx, (*p_rdr)->column, n_values, rptr, data_end,

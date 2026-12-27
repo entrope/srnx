@@ -12,6 +12,7 @@
 #include "rinex/rinex.h"
 #include "rinex/rinex_load.h"
 #include "rinex/srnx.h"
+#include "rinex/rnx_priv.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -308,6 +309,113 @@ static void check_minor_version(void)
     free(buf);
 }
 
+/* A random value whose magnitude has a random number of bits. */
+static uint64_t random_bits(uint64_t *rng)
+{
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    return *rng * 0x9E3779B97F4A7C15 >> (*rng >> 32) % 64;
+}
+
+/* Checks that struct rnx_predictor's predictions, which avoid division,
+ * are the same as those from dividing. */
+static void check_predictor_arithmetic(void)
+{
+    static const uint64_t dens[] = { 1, 2, 3, 120, 299792458, 1575420000,
+        RNX_RATIO_MAX_DEN - 1, RNX_RATIO_MAX_DEN, RNX_RATIO_MAX_DEN + 1,
+        UINT64_MAX };
+    static const int64_t dts[] = { 1, 200000, 10000000, 20000000, 300000000,
+        INT64_MAX };
+    const int n_dens = sizeof dens / sizeof dens[0];
+    const int n_dts = sizeof dts / sizeof dts[0];
+    uint64_t rng = 88172645463325252;
+    int bad_value = 0, bad_rate = 0, bad_block = 0, n_avail = 0, n_unavail = 0, n_ratio = 0;
+    int ii, jj;
+
+    for (ii = 0; ii < 20000; ++ii)
+    {
+        struct rnx_predictor calc;
+        uint64_t den = ii % 3 ? random_bits(&rng) : dens[ii / 3 % n_dens];
+        int64_t num = (int64_t)random_bits(&rng);
+        int64_t scale = ii % 4 ? 1 : 1 + (int64_t)(random_bits(&rng) % 1000000000);
+        int64_t ticks = ii % 2 ? RNX_TICKS_PER_SEC_E7 : RNX_TICKS_PER_SEC_E12;
+        int64_t dt = ii % 5 ? dts[ii / 5 % n_dts]
+            : (int64_t)(random_bits(&rng) >> 1);
+
+        den += !den;
+        dt += !dt;
+        if (ii % 7 == 0)
+            num = INT64_MIN + ii % 2;
+        else if (ii % 2)
+            num = -(num >> 1);
+        rnx_predictor_init(&calc, num, den, ticks, scale);
+
+        for (jj = 0; jj < 40; ++jj)
+        {
+            int64_t ref = (int64_t)random_bits(&rng), rb, want = 0, got = 0;
+            int want_ok, got_ok;
+
+            /* Aim some values at the points where rounding changes, which
+             * are odd multiples of 1/2. */
+            if (jj % 4 == 1 && num > 1)
+                ref = (int64_t)(((unsigned __int128)den
+                    * (random_bits(&rng) >> 32 | 1) / 2) / (uint64_t)num);
+            else if (jj == 0)
+                ref = INT64_MAX;
+            else if (jj == 2)
+                ref = -INT64_MAX;
+            else if (jj % 2)
+                ref = -(ref >> 1);
+            if (ref == INT64_MIN)
+                ref++;
+
+            want = rnx_rdiv128(rnx_rdiv128((__int128)ref * num, den), scale);
+            bad_value += rnx_predict_value(&calc, ref) != want;
+
+            /* Consecutive references are usually close to each other. */
+            rb = jj % 3 ? ref / 2 + (int64_t)(random_bits(&rng) >> 24)
+                : -(int64_t)(random_bits(&rng) >> 1);
+            want_ok = rnx_rate_predict(ref, rb, dt, ticks, num, den, &want);
+            if (want_ok)
+                want = rnx_rdiv128(want, scale);
+            got_ok = rnx_predict_rate(&calc, ref, rb, dt, &got);
+            bad_rate += want_ok != got_ok || (want_ok && want != got);
+            n_avail += want_ok;
+            n_unavail += !want_ok;
+        }
+        n_ratio += calc.rate_dt == dt;
+
+        /* Blocks of nearby reference values, some with mixed signs. */
+        {
+            int64_t refs[24], vals[24];
+            int64_t base = (int64_t)(random_bits(&rng) >> 2);
+            int width = (int)(random_bits(&rng) % 62);
+            for (jj = 0; jj < 24; ++jj)
+            {
+                refs[jj] = base + (int64_t)(random_bits(&rng) >> (63 - width) >> 1);
+                if (ii % 4 >= 2)
+                    refs[jj] = -refs[jj];
+                if (ii % 16 == 5 && jj % 2)
+                    refs[jj] = -refs[jj];
+                vals[jj] = jj;
+            }
+            if (rnx_predict_values(&calc, vals, refs, 24) != 24)
+                bad_block++;
+            for (jj = 0; jj < 24; ++jj)
+                bad_block += (uint64_t)vals[jj] - jj != (uint64_t)rnx_rdiv128(
+                    rnx_rdiv128((__int128)refs[jj] * num, den), scale);
+            refs[ii % 24] = INT64_MIN;
+            bad_block += rnx_predict_values(&calc, vals, refs, 24) != ii % 24;
+        }
+    }
+    ok(bad_value == 0, "value predictions match division (%d differ)", bad_value);
+    ok(bad_block == 0, "block predictions match division (%d differ)", bad_block);
+    ok(bad_rate == 0 && n_avail > 1000 && n_unavail > 1000 && n_ratio > 1000,
+        "rate predictions match division (%d differ; %d available, %d not; %d ratios)",
+        bad_rate, n_avail, n_unavail, n_ratio);
+}
+
 /* Mutates SOC2 payload bytes; loading must fail or succeed, never crash. */
 static void fuzz_soc2(int iterations)
 {
@@ -354,6 +462,7 @@ int main(void)
     const char *err;
     int res;
 
+    check_predictor_arithmetic();
     write_rinex();
     err = rinex_load_file(rnx_path, &text);
     ok(err == NULL, "load synthetic RINEX (%s)", err ? err : "ok");
