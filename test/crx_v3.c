@@ -296,7 +296,10 @@ static const char sat_list_crx[] =
     "3&21000090000 3&110000450000 &7&7\n"
     "3&22000090000 3&115000450000 &7&7\n";
 
-void test_sat_list_crx(void)
+/* Reads sat_list_crx, with blank tens digits in the satellite IDs of its
+ * first epoch if \a blank_1, and of its last epoch if \a blank_4.
+ */
+void test_sat_list_crx(int blank_1, int blank_4)
 {
     static const struct
     {
@@ -311,10 +314,12 @@ void test_sat_list_crx(void)
     struct rinex_stream *stream;
     struct rinex_parser *p = NULL;
     rinex_error_t err;
-    char *text;
+    char *text, *tmp;
     int ii, jj, good;
 
-    text = replace_once(sat_list_crx, "", "");
+    tmp = replace_once(sat_list_crx, "G01G02\n", blank_1 ? "G 1G 2\n" : "G01G02\n");
+    text = replace_once(tmp, "G02G03\n", blank_4 ? "G 2G 3\n" : "G02G03\n");
+    free(tmp);
     stream = rinex_buffer_stream(text, (int)strlen(text));
     if (rinex_open(&p, stream))
         BAIL_OUT("rinex_open() failed for sat_list_crx");
@@ -329,7 +334,8 @@ void test_sat_list_crx(void)
             good = p->sats[jj].system == 'G' && p->sats[jj].number == jj + 1
                 && p->obs[p->sats[jj].obs_0] == want[ii].c1c[jj];
         }
-        ok(good, "satellite-list CRX: epoch %d (%s)", ii + 1, p->errmsg);
+        ok(good, "satellite-list CRX (blanks %d %d): epoch %d (%s)",
+            blank_1, blank_4, ii + 1, p->errmsg);
     }
     ok(p->read(p) == RINEX_EOF, "satellite-list CRX: then EOF");
     p->destroy(p);
@@ -389,11 +395,13 @@ void test_long_epoch_crx(void)
 
 int main(int argc, char *argv[])
 {
-    plan(92);
+    plan(102);
 
     test_abmf00glp_crx();
     test_one_sat_crx();
-    test_sat_list_crx();
+    test_sat_list_crx(0, 0);
+    test_sat_list_crx(1, 1);
+    test_sat_list_crx(0, 1);
     test_long_epoch_crx();
 
     done_testing(); (void)argc; (void)argv;

@@ -1097,9 +1097,12 @@ static rinex_error_t crx_read_v34(struct rinex_parser *p_)
         new_nn = 0;
         for (ii = 0; ii < n_sats; ++ii)
         {
-            char sys = crx->epoch_text[41 + 3 * ii];
-            unsigned char svn = (crx->epoch_text[42 + 3 * ii] - '0') * 10
-                              + (crx->epoch_text[43 + 3 * ii] - '0');
+            char sys;
+            unsigned char svn;
+
+            /* The loop above already checked every satellite ID. */
+            (void)rnx_parse_satid(p_, &sys, &svn,
+                crx->epoch_text + 41 + 3 * ii);
             n_obs_sys = p_->n_obs[sys & 31];
 
             /* Find this satellite in the old list. */
@@ -1130,13 +1133,9 @@ static rinex_error_t crx_read_v34(struct rinex_parser *p_)
     nn = 0;
     for (ii = 0; ii < n_sats; ++ii)
     {
-        char sys = crx->epoch_text[41 + 3 * ii];
-        unsigned char svn = (crx->epoch_text[42 + 3 * ii] - '0') * 10
-                          + (crx->epoch_text[43 + 3 * ii] - '0');
-        n_obs_sys = p_->n_obs[sys & 31];
-
-        p_->sats[ii].system = sys;
-        p_->sats[ii].number = svn;
+        (void)rnx_parse_satid(p_, &p_->sats[ii].system,
+            &p_->sats[ii].number, crx->epoch_text + 41 + 3 * ii);
+        n_obs_sys = p_->n_obs[p_->sats[ii].system & 31];
         p_->sats[ii].obs_0 = nn;
 
         obs = crx_decompress_obs(crx, obs, nn, n_obs_sys, is_init, 0);

@@ -56,8 +56,9 @@ the file.
 Conversion to and from SRNX format often changes the file contents, but
 preserves the semantics.
 For example, it ensures newlines are in Unix format, does not preserve
-the order of satellites observed in each epoch, and does not preserve
-leading zeros in observation values.
+the order of satellites observed in each epoch, does not preserve
+leading zeros in observation values, and writes satellite numbers with
+two digits (`G03`) even if the original file had a blank (`G 3`).
 
 ### Mandatory and Prohibitive Words
 

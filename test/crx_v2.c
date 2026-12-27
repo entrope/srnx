@@ -138,12 +138,70 @@ void test_v2_clock(void)
         errmsg);
 }
 
+/** Read CRINEX 1 epochs whose satellite lists change between "G01" and
+ * "G 1" (3 tests).  The differences must follow each satellite.
+ */
+void test_blank_satid(void)
+{
+    static const char crx[] =
+        "1.0                 COMPACT RINEX FORMAT                    CRINEX VERS   / TYPE\n"
+        "RNX2CRX ver.4.2.0                       10-Oct-26 01:27     CRINEX PROG / DATE\n"
+        "     2.11           OBSERVATION DATA    G (GPS)             RINEX VERSION / TYPE\n"
+        "test                                                        PGM / RUN BY / DATE\n"
+        "     1    C1                                                # / TYPES OF OBSERV\n"
+        "                                                            END OF HEADER\n"
+        "&20  7  7  0  0  0.0000000  0  2G01G02\n"
+        "\n"
+        "3&20000000000\n"
+        "3&21000000000\n"
+        /* The list becomes "G 2G 1". */
+        "                 1               &2 &1\n"
+        "\n"
+        "2000\n"
+        "1000\n"
+        /* The list becomes "G01G02". */
+        "                 2               01 02\n"
+        "\n"
+        "1000\n"
+        "2000\n";
+    static const int first[3] = { 1, 2, 1 };
+    static const int64_t want[3][2] = {
+        { 20000000000LL, 21000000000LL },
+        { 21000002000LL, 20000001000LL },
+        { 20000003000LL, 21000006000LL }
+    };
+    struct rinex_stream *stream;
+    struct rinex_parser *p = NULL;
+    char *text = calloc(1, sizeof crx + 256);
+    int ii;
+
+    if (!text) BAIL_OUT("test allocation failed");
+    strcpy(text, crx);
+    stream = rinex_buffer_stream(text, sizeof crx - 1);
+    if (rinex_open(&p, stream))
+        BAIL_OUT("rinex_open() failed for blank satellite digits");
+    for (ii = 0; ii < 3; ++ii)
+    {
+        ok(p->read(p) == RINEX_SUCCESS && p->epoch.n_sats == 2
+            && p->sats[0].system == 'G' && p->sats[0].number == first[ii]
+            && p->sats[1].system == 'G' && p->sats[1].number == 3 - first[ii]
+            && p->obs[p->sats[0].obs_0] == want[ii][0]
+            && p->obs[p->sats[1].obs_0] == want[ii][1],
+            "CRINEX 1 with blank tens digits: epoch %d (%s)", ii + 1,
+            p->errmsg);
+    }
+    p->destroy(p);
+    stream->destroy(stream);
+    free(text);
+}
+
 int main(int argc, char *argv[])
 {
-    plan(66);
+    plan(69);
 
     test_at012000_crx();
     test_v2_clock();
+    test_blank_satid();
 
     done_testing(); (void)argc; (void)argv;
 }

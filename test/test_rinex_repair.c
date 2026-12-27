@@ -38,9 +38,9 @@
  *    when the neighbouring (accepted) epochs mislabel it that way.
  *  - Records with fields that the RINEX parser rejects (a value of
  *    "nan" or in scientific notation, a non-digit LLI or SSI, or a byte
- *    after a line's last field) are dropped; blanks after a line's last
- *    field are trimmed, and a satellite ID with a blank tens digit
- *    ("G 1") is written with a zero.
+ *    after a line's last field) are dropped, and blanks after a line's
+ *    last field are trimmed.  An epoch that has a satellite ID with a
+ *    blank tens digit ("G 1") is accepted, so it is left alone.
  *  - A file whose every epoch is rejected cannot be repaired: exit
  *    status 1, and no output.
  *  - An existing output file is left alone when nothing needs repair
@@ -329,6 +329,8 @@ static void write_file(const char *path, enum corruption kind, int expected)
 
         case CORRUPT_PHANTOM:
         case CORRUPT_GARBLED:
+            if (kind == CORRUPT_GARBLED && ep == SHORT_ID_EPOCH)
+                ids[0] = "G 1";
             if (expected)
                 break;
             if (ep == 0 || ep == PHANTOM_EPOCH1 || ep == N_EPOCHS - 1)
@@ -338,8 +340,6 @@ static void write_file(const char *path, enum corruption kind, int expected)
                 add_slot(ids, data, garble, &n, "e51", DATA_BLANK);
                 add_slot(ids, data, garble, &n, "   ", DATA_BLANK);
             }
-            if (kind == CORRUPT_GARBLED && ep == SHORT_ID_EPOCH)
-                ids[0] = "G 1";
             break;
 
         case CORRUPT_ACCEPTED:

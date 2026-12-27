@@ -930,7 +930,9 @@ int parse_uint
  *
  * A valid satellite ID consists of a GNSS system letter followed by
  * two decimal digits. The valid system letters are ' ' (GPS-only RINEX v2),
- * 'G', 'R', 'S', 'E', 'C', 'J', 'I'.
+ * 'G', 'R', 'S', 'E', 'C', 'J', 'I'.  The tens digit may be blank if the
+ * other is not zero ("G 3" for "G03"), as some writers do; "G  ", "G 0"
+ * and "G1 " are invalid.
  *
  * \param[out] p Pointer to the parser; used only to set p->errmsg on failure;
  * \param[out] p_sys Receives the system character.

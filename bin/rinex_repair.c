@@ -31,8 +31,7 @@
  * - Epochs that the parser accepts are copied unchanged, and their
  *   observations form each satellite's track.
  * - A rejected epoch is first reformatted: blanks after a line's last
- *   field are trimmed, and a satellite ID with a blank tens digit ("G 1")
- *   gets a zero.  If the parser then accepts it, that is the repair.
+ *   field are trimmed.  If the parser then accepts it, that is the repair.
  *   (If the parser rejects the epoch line's receiver clock offset, as
  *   when it has only one or two characters, the offset is dropped.)
  * - Otherwise the epoch's satellite IDs are ignored, and each record
@@ -875,14 +874,7 @@ static int reformat_epoch(struct epoch *ep)
 
     for (ii = 0; ii < ep->n; ++ii)
     {
-        char *id = ids + 3 * ii;
-
-        slot_id(ep, ii, id);
-        if (id[0] != '\0' && strchr("GRECJSI", id[0]) && id[1] == ' '
-            && id[2] >= '1' && id[2] <= '9')
-        {
-            id[1] = '0';
-        }
+        slot_id(ep, ii, ids + 3 * ii);
         slots[ii] = ii;
     }
     done = build_accepted(ep, ep->n, ids, slots, &buf, ep);

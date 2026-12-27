@@ -308,8 +308,11 @@ int rnx_parse_satid
     unsigned char d2 = (unsigned char)satid[2];
 
     /* Valid system letters: ' ' (GPS-only v2), 'G', 'R', 'S', 'E', 'C', 'J', 'I'.
-     * Both digit positions must be decimal digits.
+     * The number must be two decimal digits, except that some writers
+     * leave the tens digit of 1 to 9 blank.
      */
+    if (d1 == ' ' && d2 >= '1' && d2 <= '9')
+        d1 = '0';
     if ((sys != ' ' && sys != 'G' && sys != 'R' && sys != 'S'
         && sys != 'E' && sys != 'C' && sys != 'J' && sys != 'I')
         || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9')
