@@ -44,14 +44,17 @@ static void found_mismatch(void)
     had_diff = 1;
 }
 
-/** epoch_ts formats an epoch timestamp into buf (caller provides >= 32 bytes). */
-static void epoch_ts(const struct rinex_epoch *e, char buf[32])
+/** Size of a buffer for epoch_ts(), enough for any field values. */
+#define EPOCH_TS_SIZE 64
+
+/** epoch_ts formats an epoch timestamp into buf. */
+static void epoch_ts(const struct rinex_epoch *e, char buf[EPOCH_TS_SIZE])
 {
     if (e->has_ps)
-        snprintf(buf, 32, "%08d %04d %d.%07d%05d", e->yyyy_mm_dd, e->hh_mm,
+        snprintf(buf, EPOCH_TS_SIZE, "%08d %04d %d.%07d%05d", e->yyyy_mm_dd, e->hh_mm,
             e->sec_e7 / 10000000, e->sec_e7 % 10000000, e->sec_ps);
     else
-        snprintf(buf, 32, "%08d %04d %d.%07d", e->yyyy_mm_dd, e->hh_mm,
+        snprintf(buf, EPOCH_TS_SIZE, "%08d %04d %d.%07d", e->yyyy_mm_dd, e->hh_mm,
             e->sec_e7 / 10000000, e->sec_e7 % 10000000);
 }
 
@@ -153,7 +156,7 @@ static void compare_epoch(
     int i2, struct sat_cursor *c2
 )
 {
-    char ts[32];
+    char ts[EPOCH_TS_SIZE];
     int ii, n_sv_max, sys;
 
     epoch_ts(&data1.epoch[i1], ts);
@@ -228,7 +231,7 @@ static void compare_epoch(
              * is missing there.
              */
             {
-                char where[48];
+                char where[EPOCH_TS_SIZE + 8];
                 int jj, diff = 0;
 
                 snprintf(where, sizeof where, "epoch %s", ts);
@@ -404,24 +407,27 @@ static int untimed_event_cmp(const struct event_key *a, const struct event_key *
     return opt_epoch_cmp(a->prev, b->prev);
 }
 
+/** Size of a buffer for event_desc(). */
+#define EVENT_DESC_SIZE (EPOCH_TS_SIZE + 24)
+
 /** Describe the position of an event with key \a key. */
-static void event_desc(const struct event_key *key, char buf[64])
+static void event_desc(const struct event_key *key, char buf[EVENT_DESC_SIZE])
 {
-    char ts[32];
+    char ts[EPOCH_TS_SIZE];
 
     if (key->has_time)
     {
         epoch_ts(&key->time, ts);
-        snprintf(buf, 64, "event at %s", ts);
+        snprintf(buf, EVENT_DESC_SIZE, "event at %s", ts);
     }
     else if (key->prev)
     {
         epoch_ts(key->prev, ts);
-        snprintf(buf, 64, "untimed event after %s", ts);
+        snprintf(buf, EVENT_DESC_SIZE, "untimed event after %s", ts);
     }
     else
     {
-        snprintf(buf, 64, "untimed event before the first epoch");
+        snprintf(buf, EVENT_DESC_SIZE, "untimed event before the first epoch");
     }
 }
 
@@ -742,7 +748,7 @@ static void match_events(
 )
 {
     int i1 = 0, i2 = 0, res;
-    char desc[64];
+    char desc[EVENT_DESC_SIZE];
 
     while (i1 < n1 || i2 < n2)
     {
@@ -889,7 +895,7 @@ static void build_obs_pairs(void)
 static void compare_files(void)
 {
     struct sat_cursor *c1, *c2;
-    char ts[32];
+    char ts[EPOCH_TS_SIZE];
     int i1, i2, n1, n2, n_sv1, n_sv2, cmp, ii;
 
     n1 = data1.epoch_used;
