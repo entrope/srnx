@@ -2660,8 +2660,9 @@ static int decompress_predicted_ssis(
     uint64_t ii, kk, val, count, n_values = p_socd->n_values;
     int res;
 
+    /* An SSI reference is not a step of this chunk's prediction chain. */
     res = srnx_column_values(p_socd->parent, p_socd->name,
-        p_socd->ssi_ref - 1, 1, &col);
+        p_socd->ssi_ref - 1, 0, &col);
     if (res)
         return res;
     if (col->n_values != n_values)
