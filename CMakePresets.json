@@ -1,0 +1,16 @@
+{
+    "version": 3,
+    "cmakeMinimumRequired": { "major": 3, "minor": 22, "patch": 0 },
+    "configurePresets": [
+        {
+            "name": "release",
+            "displayName": "Optimized for this computer's CPU",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/+release",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g -DNDEBUG -march=native"
+            }
+        }
+    ]
+}

@@ -159,11 +159,20 @@ tracked in this repository; no external RINEX corpus is needed for the
 functional tests. Tests labeled `benchmark` are separate microbenchmarks
 and are excluded by `-L function`.
 
-For an optimized build, use something like:
+For an optimized build, use the `release` preset:
 
 ```bash
-cmake -G Ninja -B +release -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --preset release
 ninja -C +release
+```
+
+The preset (in `CMakePresets.json`) compiles with `-march=native`, so
+the programs may not run on an older or different CPU. To build programs
+for other computers, configure without it:
+
+```bash
+cmake -G Ninja -B +portable -DCMAKE_BUILD_TYPE=RelWithDebInfo
+ninja -C +portable
 ```
 
 ## Tools
