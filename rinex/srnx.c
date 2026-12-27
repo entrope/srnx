@@ -2033,6 +2033,74 @@ static int srnx_satellite_times(
     return 0;
 }
 
+/** Finds where the unary quotients of a split-Rice block end.
+ *
+ * Each quotient is that many one bits ended by a zero bit, most
+ * significant bit first.  Rather than decode them one after another, this
+ * lists the positions of the zero bits, 64 bits of input at a time; a
+ * quotient is the distance between adjacent zeros, less one.
+ *
+ * \param[out] ends Receives the bit offsets from \a data of the first
+ *   \a count zero bits.  Must have room for \a count + 63 entries,
+ *   because this may write past the last zero that it needs.
+ * \param[in] data Start of the quotients.
+ * \param[in] end End of the packed data.
+ * \param[in] count Number of quotients; must be positive.
+ * \returns The byte after the last quotient (whose last byte is padded),
+ *   or NULL if there are fewer than \a count quotients before \a end.
+ */
+static const char *soc2_quotient_ends(
+    uint64_t *ends,
+    const char *data,
+    const char *end,
+    int count
+)
+{
+    const char *pos = data;
+    uint64_t base = 0;
+    int found = 0;
+
+    while (found < count)
+    {
+        uint64_t word = UINT64_MAX;
+        uint64_t *out = ends + found;
+        size_t avail = (size_t)(end - pos);
+        int ii;
+
+        if (avail >= sizeof word)
+            memcpy(&word, pos, sizeof word);
+        else if (avail > 0)
+            memcpy(&word, pos, avail); /* the rest stays one bits */
+        else
+            return NULL;
+
+        /* Set a bit for each zero, with the first one least significant:
+         * the word is little-endian, so reverse the bits of each byte. */
+        word = ~word;
+        word = (word >> 4 & 0x0F0F0F0F0F0F0F0F) | (word & 0x0F0F0F0F0F0F0F0F) << 4;
+        word = (word >> 2 & 0x3333333333333333) | (word & 0x3333333333333333) << 2;
+        word = (word >> 1 & 0x5555555555555555) | (word & 0x5555555555555555) << 1;
+
+        /* Write eight positions per pass, whether or not there are that
+         * many, to avoid a hard-to-predict branch.  Setting the top bit
+         * keeps the operand nonzero and does not change a real position. */
+        found += __builtin_popcountll(word);
+        while (word)
+        {
+            for (ii = 0; ii < 8; ++ii)
+            {
+                *out++ = base + (unsigned)__builtin_ctzll(word | (uint64_t)1 << 63);
+                word &= word - 1;
+            }
+        }
+
+        base += 64;
+        pos += avail < sizeof word ? avail : sizeof word;
+    }
+
+    return data + ends[count - 1] / 8 + 1;
+}
+
 /** Decodes a SOC2 chunk's packed observations into \a column.
  *
  * \a data and \a end delimit the blocks; \a order and \a state are the
@@ -2053,6 +2121,7 @@ static int soc2_decode_blocks(
 )
 {
     int64_t rem[RNX_MAX_RICE_BLOCK];
+    uint64_t ends[1 + RNX_MAX_RICE_BLOCK + 63];
     uint64_t kk = 0, count, jj;
     int64_t delta, qq_pred;
     int ii;
@@ -2127,8 +2196,8 @@ static int soc2_decode_blocks(
 
         if ((ch >> 5) < RNX_N_BLOCK_SIZES)
         {
-            int mm = rnx_rice_block_sizes[ch >> 5], rr = ch & 31, bit = 0;
-            uint64_t mask = rr ? ((uint64_t)1 << rr) - 1 : 0;
+            int mm = rnx_rice_block_sizes[ch >> 5], rr = ch & 31;
+            uint64_t mask = rr ? ((uint64_t)1 << rr) - 1 : 0, high;
 
             if ((uint64_t)mm > n_values - kk)
                 goto corrupt;
@@ -2144,58 +2213,19 @@ static int soc2_decode_blocks(
                 memset(rem, 0, (size_t)mm * sizeof rem[0]);
             }
 
-            /* Quotients: one bits ended by a zero bit, MSB first.  Read
-             * 64 bits at a time while at least eight bytes remain. */
-            for (ii = 0; ii < mm; ++ii)
+            data = soc2_quotient_ends(ends + 1, data, end, mm);
+            if (!data)
+                goto corrupt;
+            ends[0] = UINT64_MAX;
+            for (ii = 0, high = 0; ii < mm; ++ii)
             {
-                uint64_t qq = 0, uu;
-                if (end - data >= 8)
-                {
-                    uint64_t word;
-                    unsigned ones;
-                    memcpy(&word, data, 8);
-                    word = __builtin_bswap64(word) << bit;
-                    ones = ~word ? (unsigned)__builtin_clzll(~word) : 64;
-                    if (ones < 64u - bit)
-                    {
-                        unsigned total = bit + ones + 1;
-                        qq = ones;
-                        data += total >> 3;
-                        bit = total & 7;
-                        goto have_quotient;
-                    }
-                }
-                for (;;)
-                {
-                    unsigned vv, ones, avail;
-                    if (data >= end)
-                        goto corrupt;
-                    vv = ((unsigned)(unsigned char)*data << bit) & 0xFF;
-                    avail = 8 - bit;
-                    ones = (unsigned)__builtin_clz(~(vv << 24));
-                    if (ones < avail)
-                    {
-                        qq += ones;
-                        bit += ones + 1;
-                        if (bit == 8)
-                        {
-                            data++;
-                            bit = 0;
-                        }
-                        break;
-                    }
-                    qq += avail;
-                    data++;
-                    bit = 0;
-                }
-            have_quotient:
-                if (rr && (qq >> (64 - rr)))
-                    goto corrupt; /* value would not fit in 64 bits */
-                uu = qq << rr | ((uint64_t)rem[ii] & mask);
+                uint64_t qq = ends[ii + 1] - ends[ii] - 1;
+                uint64_t uu = qq << rr | ((uint64_t)rem[ii] & mask);
+                high |= qq;
                 rem[ii] = (int64_t)(uu >> 1) ^ -(int64_t)(uu & 1);
             }
-            if (bit)
-                data++;
+            if (rr && (high >> (64 - rr)))
+                goto corrupt; /* value would not fit in 64 bits */
 
             /* Undelta the block, then add predictions and scale. */
             soc2_undelta_block(state, order, rem, mm);
