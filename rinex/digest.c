@@ -11,7 +11,7 @@
  *
  * CRC32C acceleration:
  *   x86-64: SSE 4.2 crc32 instruction (runtime-detected).
- *   ARMv8:  crc32cb/crc32cd instructions (compile-time, __ARM_FEATURE_CRC32).
+ *   ARMv8:  crc32cb/crc32cx instructions (compile-time, __ARM_FEATURE_CRC32).
  *   Fallback: 256-entry table (reflected polynomial 0x82F63B78).
  */
 
@@ -24,7 +24,9 @@
 # include <blake3.h>
 #endif
 
-#if defined(__SSE4_2__)
+#if defined(__ARM_FEATURE_CRC32)
+# include <arm_acle.h>
+#elif defined(__SSE4_2__)
 # include <immintrin.h>
 #endif
 
@@ -118,7 +120,7 @@ static uint32_t crc32c_table_impl(const unsigned char *data, size_t len)
 }
 
 /* ------------------------------------------------------------------ */
-/* ARMv8 CRC32C (crc32cb / crc32cd instructions)                      */
+/* ARMv8 CRC32C (crc32cb / crc32cx instructions)                      */
 /* ------------------------------------------------------------------ */
 
 #if defined(__ARM_FEATURE_CRC32)
@@ -135,14 +137,14 @@ static uint32_t crc32c_arm(const unsigned char *data, size_t len)
         uint64_t val;
 
         memcpy(&val, p, 8);
-        crc = __builtin_arm_crc32cd(crc, val);
+        crc = __crc32cd(crc, val);
         p += 8;
         remaining -= 8;
     }
 
     /* Remaining bytes. */
     while (remaining--)
-        crc = __builtin_arm_crc32cb(crc, *p++);
+        crc = __crc32cb(crc, *p++);
 
     return ~crc;
 }
