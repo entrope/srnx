@@ -53,14 +53,14 @@ static void write_rinex(void)
 {
     const double c = 299792458.0, f1 = 1575420000.0, f2 = 1227600000.0;
     FILE *out = fopen(rnx_path, "w");
-    unsigned rng = 1;
+    unsigned rng = 1, s_rng = 2;
     int ee, ss;
 
     if (!out)
         BAIL_OUT("cannot write %s", rnx_path);
     fprintf(out, "%-60s%s\n", "     3.04           OBSERVATION DATA    G",
         "RINEX VERSION / TYPE");
-    fprintf(out, "%-60s%s\n", "G    8 C1C L1C D1C S1C C2W L2W D2W S2W",
+    fprintf(out, "%-60s%s\n", "G    9 C1C L1C D1C S1C S1W C2W L2W D2W S2W",
         "SYS / # / OBS TYPES");
     fprintf(out, "%-60s%s\n", "", "END OF HEADER");
 
@@ -80,7 +80,8 @@ static void write_rinex(void)
             range = 2.1e7 + 1e6 * ss + (650.0 - 300.0 * ss) * tt + 0.04 * tt * tt;
             rate = (650.0 - 300.0 * ss) + 0.08 * tt;
             s1 = 44.0 + 6.0 * sin(tt / 15.0 + ss);
-            s2 = s1 - 4.0;
+            /* S1W and S2W are equal, but too noisy to predict otherwise. */
+            s2 = s1 - 4.0 + noise(&s_rng);
             /* Satellite 1's L1C is missing for two epochs, so its C1C has
              * no prediction there (an unpredicted-values block). */
             l1_present = !(ss == 0 && (ee == 30 || ee == 31));
@@ -97,6 +98,7 @@ static void write_rinex(void)
             field(out, -rate * f1 / c + dopp_noise, 1, ' ');
             /* S1C has SSIs, but must not be its own SSI reference. */
             field(out, s1, 1, (char)('0' + (int)(s1 / 6)));
+            field(out, s2, 1, ' ');
             field(out, range + code_noise + 0.01 * noise(&rng), 1, ' ');
             field(out, range * f2 / c - 2000.0 * (ss + 1), 1,
                 (char)('0' + (int)(s2 / 6)));
@@ -240,12 +242,12 @@ static int list_chunks(const unsigned char *buf, size_t len, const char *fourcc,
 
 static void check_modes(void)
 {
-    static const char codes[] = "C1C L1C D1C S1C C2W L2W D2W S2W";
+    static const char codes[] = "C1C L1C D1C S1C S1W C2W L2W D2W S2W";
     struct chunk_info chunks[64];
     unsigned char *buf;
     size_t len;
     int n, ii, kinds[4] = {0, 0, 0, 0}, ssi_refs = 0, self_refs = 0;
-    int code_refs = 0, dopp_refs = 0, long_chains = 0;
+    int code_refs = 0, dopp_refs = 0, strength_refs = 0, long_chains = 0;
 
     buf = read_file(raw_path, &len);
     ok(buf != NULL, "read digest-free SOC2 file");
@@ -253,7 +255,7 @@ static void check_modes(void)
         return;
     ok(len > 7 && buf[5] == 1 && buf[6] == 1, "SOC2 file has version 1.1");
     n = list_chunks(buf, len, "SOC2", chunks, 64);
-    ok(n == N_SATS * 8, "one SOC2 chunk per signal (%d)", n);
+    ok(n == N_SATS * 9, "one SOC2 chunk per signal (%d)", n);
     for (ii = 0; ii < n; ++ii)
     {
         const unsigned char *pp = buf + chunks[ii].payload + 8;
@@ -272,6 +274,7 @@ static void check_modes(void)
             pp += ssi_len;
             ref = uleb(&pp);
             code_refs += !memcmp(payload + 4, "C2W", 3) && ref == 0;
+            strength_refs += !memcmp(payload + 4, "S2W", 3) && ref == 4;
             if (!memcmp(payload + 4, "D2W", 3) && ref == 2)
             {
                 dopp_refs++;
@@ -283,6 +286,8 @@ static void check_modes(void)
     ok(kinds[2] > 0, "rate predictors used (%d chunks)", kinds[2]);
     ok(code_refs > 0, "C2W predicted from C1C (%d chunks)", code_refs);
     ok(dopp_refs == N_SATS - 1, "D2W predicted from D1C (%d chunks)", dopp_refs);
+    ok(strength_refs == N_SATS, "S2W predicted from S1W (%d chunks)",
+        strength_refs);
     /* G01's reference phase is L2W, so D1C is predicted from L1C, which is
      * predicted from L2W; D2W from D1C would be a third step. */
     ok(long_chains == 0, "prediction chains are at most two steps");

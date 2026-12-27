@@ -1162,24 +1162,33 @@ static int64_t soc2_scale(const int64_t *obs, int count)
     return scale <= 0 || scale > 1000000 ? 1 : scale;
 }
 
-/** Nonzero if codes \a aa and \a bb are both Doppler or both pseudoranges. */
+/** Nonzero if codes \a aa and \a bb are both Doppler, both pseudoranges, or
+ * both signal strengths from semi-codeless (Z) tracking of GPS P(Y).  Such
+ * tracking combines L1 and L2, so receivers report equal or similar
+ * strengths for S1W and S2W; other signals' strengths are not close
+ * enough for prediction to be worth its cost. */
 static int soc2_same_type(const char *aa, const char *bb)
 {
     if (aa[0] == 'D')
         return bb[0] == 'D';
+    if (aa[0] == 'S')
+        return bb[0] == 'S' && aa[2] == 'W' && bb[2] == 'W';
     return (aa[0] == 'C' || aa[0] == 'P') && (bb[0] == 'C' || bb[0] == 'P');
 }
 
-/** Reconsiders the predictors in \a plans[] for the pseudoranges and
- * Doppler of \a sv: each may instead be predicted from an earlier signal of
- * the same type, if soc2_estimate() says that is smaller.  Pseudoranges
- * from one satellite share noise, and Doppler shares even more, that a
- * carrier phase does not predict.
+/** Reconsiders the predictors in \a plans[] for the pseudoranges, Doppler
+ * and signal strengths of \a sv: each may instead be predicted from an
+ * earlier signal of the same type (see soc2_same_type()), if
+ * soc2_estimate() says that is smaller.  Pseudoranges from one satellite
+ * share noise, and Doppler shares even more, that a carrier phase does not
+ * predict.
  *
  * A reference always precedes its user in the order of observation codes,
  * and is itself unpredicted or predicted from an unpredicted signal, which
  * keeps prediction chains within the format's limit of two steps.  (The
  * encoder may still drop a planned predictor, which only shortens them.)
+ * A signal strength's reference is always unpredicted, because older
+ * versions of the reader reject SSI references predicted in two steps.
  * Returns 0, or -1 if out of memory. */
 static int soc2_plan_same_type(const struct rinex_data *data,
     const struct rinex_satellite_data *sv,
@@ -1217,7 +1226,8 @@ static int soc2_plan_same_type(const struct rinex_data *data,
             if (sv->start[kk] < 0 || !soc2_same_type(code, p_sys->obs[kk]))
                 continue;
             if (kk_pred->kind != SRNX_PRED_NONE
-                && plans[kk_pred->ref].pred.kind != SRNX_PRED_NONE)
+                && (code[0] == 'S'
+                    || plans[kk_pred->ref].pred.kind != SRNX_PRED_NONE))
                 continue;
             pred.ref = kk;
             if (code[0] == 'D')

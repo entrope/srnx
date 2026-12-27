@@ -666,6 +666,12 @@ The encoding procedure for `SOCD` applies, with these changes:
      This is usually much smaller than prediction from carrier phase.
      The earlier signal must be unpredicted, or predicted from an
      unpredicted signal, to respect the limit on prediction chains.
+   - The GPS signal strength `S2W`, from `S1W`: kind 1 with
+     `num / den = 1`.
+     Many receivers report equal or nearly equal values for the two,
+     because they track P(Y) code by combining L1 and L2.
+     Writers SHOULD NOT use an SSI reference that is predicted from a
+     predicted signal, because some readers do not accept that.
    - For GLONASS FDMA signals, the frequencies depend on the
      satellite's frequency channel (from the `GLONASS SLOT / FRQ #`
      header record, or estimated from the data).
