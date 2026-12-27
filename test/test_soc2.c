@@ -461,6 +461,27 @@ static void fuzz_soc2(int iterations)
     free(buf);
 }
 
+/* Checks that \a raw_path loads like \a text after its SDIR offset is
+ * removed, so that the reader has to search for each satellite. */
+static void check_without_sdir(const struct rinex_data *text, const char *what)
+{
+    struct rinex_data data;
+    unsigned char *buf;
+    size_t len;
+    int res;
+
+    buf = read_file(raw_path, &len);
+    if (!buf)
+        BAIL_OUT("cannot read %s", raw_path);
+    memset(buf + 9, 0, 12); /* the SRNX payload after the digest types */
+    write_file(bad_path, buf, len);
+    res = srnx_load(bad_path, &data);
+    ok(res == 0 && same_data(text, &data), "%s: loads without SDIR (%s)",
+        what, res ? data.error : "ok");
+    free_rinex_data(&data);
+    free(buf);
+}
+
 int main(void)
 {
     struct rinex_data text, soc2, socd;
@@ -503,6 +524,7 @@ int main(void)
 
     check_modes();
     check_minor_version();
+    check_without_sdir(&text, "SATE");
     fuzz_soc2(3000);
 
     free_rinex_data(&text);

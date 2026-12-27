@@ -466,6 +466,12 @@ static int srnx_parse_rhdr_v3(
      */
     for (kk = 1; !memcmp(line + 60, sys_n_obs, sizeof(sys_n_obs) - 1); ++kk)
     {
+        if (kk > 32)
+        {
+            srnx_errorf(srnx, "too many satellite systems");
+            return SRNX_CORRUPT;
+        }
+
         /* How many observations for this system? */
         sys_id = line[0];
         res = parse_uint(&n_obs, line + 3, 3);
@@ -1411,6 +1417,7 @@ static int64_t srnx_find_sate(
 )
 {
     uint64_t whence, next, u64;
+    int64_t start;
     const char *payload, *rptr;
     int res;
 
@@ -1473,7 +1480,7 @@ static int64_t srnx_find_sate(
         {
             /* Find the next SATE chunk. */
             res = srnx_find_chunk(srnx, "SATE", whence, &payload, &u64,
-                NULL, &next);
+                &start, &next);
             if (res < 0)
             {
                 return res;
@@ -1486,7 +1493,7 @@ static int64_t srnx_find_sate(
             /* Is this the right SATE chunk? */
             if (!memcmp(payload, name.name, sizeof name.name))
             {
-                return whence;
+                return start;
             }
         }
     }
@@ -3312,6 +3319,11 @@ int srnx_get_presence_runs(
 
     /* Parse epoch presence RLE. */
     n_runs = uleb128(&rptr) + 1;
+    if (n_runs > srnx->data_size)
+    {
+        srnx_errorf(srnx, "too many runs of epoch presence");
+        return SRNX_CORRUPT;
+    }
 
     /* Allocate *p_runs with enough capacity. */
     *p_alloc = (n_runs > 4) ? (int)n_runs : 4;
@@ -3328,7 +3340,7 @@ int srnx_get_presence_runs(
     for (ii = 0; ii < (int)n_runs && rptr < payload_end; ++ii)
     {
         uint64_t absent_val = uleb128(&rptr);
-        if (absent_val > INT_MAX)
+        if (absent_val > (uint64_t)(INT_MAX - epoch))
         {
             srnx_errorf(srnx, "absence value too long");
             return SRNX_CORRUPT;
@@ -3347,6 +3359,11 @@ int srnx_get_presence_runs(
             return SRNX_CORRUPT;
         }
         present = (int)present_val;
+        if (present > INT_MAX - epoch)
+        {
+            srnx_errorf(srnx, "presence run too long");
+            return SRNX_CORRUPT;
+        }
 
         /* Grow *p_runs if needed. */
         if (*p_n_runs >= *p_alloc)
