@@ -7,6 +7,7 @@
  *   2  CRC32C (accelerated or table-driven Castagnoli)
  *   4  BLAKE3-128     (libblake3, 16-byte output)
  *   5  BLAKE3-256     (libblake3, 32-byte output)
+ * The BLAKE3 digests are computed only if HAVE_BLAKE3 is defined.
  *
  * CRC32C acceleration:
  *   x86-64: SSE 4.2 crc32 instruction (runtime-detected).
@@ -19,7 +20,9 @@
 #include <assert.h>
 #include <string.h>
 
-#include <blake3.h>
+#if defined(HAVE_BLAKE3)
+# include <blake3.h>
+#endif
 
 #if defined(__SSE4_2__)
 # include <immintrin.h>
@@ -233,6 +236,7 @@ int rnx_digest(int id, const void *buf, size_t len, unsigned char *out)
         out[3] = (unsigned char)(crc >> 24);
         return 4;
     }
+#if defined(HAVE_BLAKE3)
     case 4:
     case 5:
     { blake3_hasher h;
@@ -241,6 +245,7 @@ int rnx_digest(int id, const void *buf, size_t len, unsigned char *out)
       blake3_hasher_finalize(&h, out, (size_t)rnx_digest_length(id));
       return (id == 4) ? 16 : 32;
     }
+#endif
     }
 
     return -1;

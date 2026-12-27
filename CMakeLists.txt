@@ -38,6 +38,7 @@ else()
 endif()
 add_compile_definitions($<$<BOOL:${HAVE_AVX2}>:HAVE_AVX2>)
 
+add_compile_definitions(HAVE_BLAKE3)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(BLAKE3 REQUIRED libblake3)
 
@@ -66,7 +67,6 @@ target_link_libraries(rinex PRIVATE ${BLAKE3_LIBRARIES})
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     target_compile_options(rinex PRIVATE -msse4.2)
 endif()
-target_compile_definitions(rinex PRIVATE HAVE_BLAKE3)
 add_library(tap STATIC
     libtap/tap.c)
 

@@ -16,7 +16,9 @@ extern "C" {
 /** Returns the output length in bytes for digest identifier \a id.
  *
  * \returns Zero for id 0 (null digest), a positive size for supported
- *   digests, or a negative value if \a id is unsupported or unknown.
+ *   digests, or a negative value if \a id is unknown.  The length is
+ *   known even for a digest that this build cannot compute (BLAKE3
+ *   without HAVE_BLAKE3), so that files using it can be parsed.
  */
 int rnx_digest_length(int id);
 

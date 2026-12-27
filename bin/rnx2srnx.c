@@ -56,7 +56,11 @@
  * + spec defaults, in rnx2srnx_search) reproduces an unmodified rnx2srnx
  * run's file size. */
 static int g_chunk_digest_id = 2;    /* CRC32C */
+#if defined(HAVE_BLAKE3)
 static int g_file_digest_id  = 5;    /* BLAKE3-256 */
+#else
+static int g_file_digest_id  = 2;    /* CRC32C */
+#endif
 
 /* Upper bound on SLEB128-run length considered by dp_core (--max-sleb-run). */
 static int g_max_sleb_run = 16;
@@ -302,6 +306,7 @@ struct sdir_entry
 static int parse_digest_flag(const char *arg, const char *prefix, int *out)
 {
     size_t plen = strlen(prefix);
+    unsigned char digest[64];
     const char *val;
     char *endp;
     long id;
@@ -315,7 +320,7 @@ static int parse_digest_flag(const char *arg, const char *prefix, int *out)
         fprintf(stderr, "Invalid digest id in '%s'\n", arg);
         exit(EXIT_FAILURE);
     }
-    if (rnx_digest_length((int)id) < 0)
+    if (rnx_digest((int)id, "", 0, digest) < 0)
     {
         fprintf(stderr, "Unsupported digest id %ld\n", id);
         exit(EXIT_FAILURE);
