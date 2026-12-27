@@ -1,28 +1,27 @@
 #include "rinex/rnx_priv.h"
 #include <x86intrin.h>
 
+/* Every function here needs this, including the ones that parse_simd.ii
+ * defines: the file is compiled for the baseline CPU, and compilers do not
+ * inline a function (or intrinsic) for AVX2 into one that is not.
+ */
+#define SIMD_TARGET __attribute__((target("avx2")))
+
 static const char shuffle_8[31] __attribute__((aligned(16))) = {
     15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
-static void transpose_8_avx2(int64_t out[8], const char in[], int nbits)
-    __attribute__((target("avx2")));
-
 /* SSE and AVX don't have native forms of these instructions, because
  * the bit-cast between int and float is supposedly a noop.
  */
 
-static inline int _mm_movemask_epi32(__m128i x)
-    __attribute__((target("avx2")));
-static inline int _mm_movemask_epi32(__m128i x)
+SIMD_TARGET static inline int _mm_movemask_epi32(__m128i x)
 {
     return _mm_movemask_ps(_mm_castsi128_ps(x));
 }
 
-static inline int _mm256_movemask_epi32(__m256i x)
-    __attribute__((target("avx2")));
-static inline int _mm256_movemask_epi32(__m256i x)
+SIMD_TARGET static inline int _mm256_movemask_epi32(__m256i x)
 {
     return _mm256_movemask_ps(_mm256_castsi256_ps(x));
 }
@@ -30,7 +29,7 @@ static inline int _mm256_movemask_epi32(__m256i x)
 /* Transpose an 8-by-nbits (each 8 bits adjacent) matrix to \a out[0..7].
  * The nbit-bit values are sign-extended.
  */
-void transpose_8_avx2(int64_t out[8], const char in[], int nbits)
+SIMD_TARGET static void transpose_8_avx2(int64_t out[8], const char in[], int nbits)
 {
     int ii;
 
@@ -66,7 +65,7 @@ void transpose_8_avx2(int64_t out[8], const char in[], int nbits)
 /** Decode a row-major K-rows × (count/8)-bytes bit matrix as count/8
  * consecutive 8-wide transpositions, one per column group of 8 values.
  */
-void rnx_avx2_transpose(int64_t *out, const char *in, int bits, int count)
+SIMD_TARGET void rnx_avx2_transpose(int64_t *out, const char *in, int bits, int count)
 {
     int n_groups = count >> 3;
     int gg, rr;
@@ -80,7 +79,7 @@ void rnx_avx2_transpose(int64_t *out, const char *in, int bits, int count)
     }
 }
 
-static __m256i rnx_parse_4(
+SIMD_TARGET static __m256i rnx_parse_4(
     const __m128i *v_obs
 )
 {
@@ -148,7 +147,7 @@ static __m256i rnx_parse_4(
     return t9;
 }
 
-static inline const char *rnx_avx2_parse_obs
+SIMD_TARGET static inline const char *rnx_avx2_parse_obs
 (
     struct rinex_parser *p,
     const char *obs,
@@ -245,7 +244,7 @@ static inline const char *rnx_avx2_parse_obs
     return obs + cnt;
 }
 
-static inline void rnx_avx2_parse_outro(
+SIMD_TARGET static inline void rnx_avx2_parse_outro(
     struct rinex_parser *p,
     __m128i v_obs[],
     const int idx[],
@@ -319,7 +318,7 @@ static inline void rnx_avx2_parse_outro(
 #define SIMD_PARSE_OUTRO \
     if (kk) rnx_avx2_parse_outro(&p->base, v_obs, idx, blank_bits, kk);
 
-static int rnx_avx2_get_n_newlines_inner(
+SIMD_TARGET static int rnx_avx2_get_n_newlines_inner(
     const struct rinex_parser *p,
     uint64_t *p_whence,
     int n_lines,

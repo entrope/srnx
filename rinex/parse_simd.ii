@@ -6,7 +6,12 @@
 
 #define CONCAT_4(A, B, C, D) A ## B ## C ## D
 #define CONCAT_4_B(A, B, C, D) CONCAT_4(A, B, C, D)
-#define SIMD_FN(RETTYPE, SUFFIX) RETTYPE CONCAT_4_B(rnx_, SIMD_TYPE, _, SUFFIX)
+#define SIMD_FN(RETTYPE, SUFFIX) SIMD_TARGET RETTYPE CONCAT_4_B(rnx_, SIMD_TYPE, _, SUFFIX)
+
+/* Attributes that the translation unit's SIMD functions need, if any. */
+#if !defined(SIMD_TARGET)
+# define SIMD_TARGET
+#endif
 
 /* RINEX observation parsing functions:
  * - rnx_read_v2_observations()
