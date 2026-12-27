@@ -1,5 +1,6 @@
 /** Regression tests for bounded header, stream and EPOC decoding. */
 #include "rinex/rnx_priv.h"
+#include "rinex/rinex_load.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -51,6 +52,59 @@ static void test_headers(void)
     err = rinex_open(&parser, stream);
     ok(err != NULL, "missing observation-code continuation is rejected safely");
     if (parser) parser->destroy(parser);
+    stream->destroy(stream);
+    free(text);
+}
+
+/* Lines of exactly 13 codes have no continuation line, wherever they
+ * are in the list of constellations.
+ */
+static void test_full_obs_lines(void)
+{
+    static const char full_header[] =
+        "     3.04           OBSERVATION DATA    M                   RINEX VERSION / TYPE\n"
+        "C   13 C2I L2I D2I S2I C6I L6I D6I S6I C7I L7I D7I S7I C5X  SYS / # / OBS TYPES\n"
+        "G    2 C1C L1C                                              SYS / # / OBS TYPES\n"
+        "E   26 C1X L1X D1X S1X C5X L5X D5X S5X C6X L6X D6X S6X C7X  SYS / # / OBS TYPES\n"
+        "       L7X D7X S7X C8X L8X D8X S8X C1C L1C D1C S1C C5Q L5Q  SYS / # / OBS TYPES\n"
+        "J    1 C1C                                                  SYS / # / OBS TYPES\n"
+        "R   13 C1C L1C D1C S1C C1P L1P D1P S1P C2C L2C D2C S2C C2P  SYS / # / OBS TYPES\n"
+        "                                                            END OF HEADER\n"
+        "> 2024 03 01 12 00  0.0000000  0  1\n"
+        "G01  20000000.000   105000000.000\n";
+    static const struct
+    {
+        char sys;
+        int n_obs;
+        char last[4];
+    } want[] =
+    {
+        { 'C', 13, "C5X" }, { 'G', 2, "L1C" }, { 'E', 26, "L5Q" },
+        { 'J', 1, "C1C" }, { 'R', 13, "C2P" },
+    };
+    struct rinex_data data = {0};
+    const struct rinex_system_data *sys;
+    struct rinex_stream *stream;
+    const char *err;
+    char *text;
+    size_t ii;
+
+    text = calloc(sizeof full_header + RINEX_EXTRA, 1);
+    if (!text) BAIL_OUT("test allocation failed");
+    memcpy(text, full_header, sizeof full_header);
+    stream = rinex_buffer_stream(text, sizeof full_header - 1);
+
+    err = rinex_load(stream, &data);
+    ok(err == NULL, "header with full lines of codes loads: %s", err ? err : "ok");
+    for (ii = 0; !err && ii < sizeof want / sizeof want[0]; ++ii)
+    {
+        sys = &data.sys[want[ii].sys & 31];
+        ok(sys->n_obs == want[ii].n_obs
+            && !strcmp(sys->obs[want[ii].n_obs - 1], want[ii].last),
+            "%c has %d codes, ending with %s", want[ii].sys, want[ii].n_obs,
+            want[ii].last);
+    }
+    free_rinex_data(&data);
     stream->destroy(stream);
     free(text);
 }
@@ -165,6 +219,7 @@ static void test_epoc(void)
 int main(void)
 {
     test_headers();
+    test_full_obs_lines();
     test_mmap();
     test_epoc();
     done_testing();

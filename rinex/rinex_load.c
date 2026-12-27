@@ -188,17 +188,15 @@ const char *rnx_data_init_cons_v34(struct rinex_data *out)
             p_cons->obs[ofs][3] = '\0';
             sep += 4;
 
-            /* Are we at the end of the line? */
-            if (ofs % 13 == 12)
+            /* Do more codes follow on another line? */
+            if (ofs % 13 == 12 && (ofs + 1) < n_obs)
             {
                 sep = strchr(sep, '\n');
                 if (sep == NULL || (sep + 72) > (out->file_header + out->file_header_len))
                     return "SYS / # / OBS TYPES ran past end of file header";
                 if (strncmp(sep + 61, sys_n_obs_types, sizeof sys_n_obs_types - 1))
                     return "SYS / # / OBS TYPES header ended prematurely";
-                ++sep; /* skip newline */
-                if ((ofs + 1) < n_obs)
-                    sep += 6; /* skip first six spaces of next line */
+                sep += 7; /* skip newline and first six spaces of next line */
             }
         }
 
