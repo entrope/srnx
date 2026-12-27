@@ -71,7 +71,7 @@ static void write_rinex(void)
             ee / 60, (double)(ee % 60), n_sats);
         for (ss = 0; ss < N_SATS; ++ss)
         {
-            double tt = ee, range, rate, s1, s2;
+            double tt = ee, range, rate, s1, s2, code_noise, dopp_noise;
             int l1_present;
 
             if (ss == 1 && ee >= 40 && ee < 45)
@@ -84,17 +84,22 @@ static void write_rinex(void)
              * no prediction there (an unpredicted-values block). */
             l1_present = !(ss == 0 && (ee == 30 || ee == 31));
 
+            /* Most pseudorange and Doppler noise is common to both bands, so
+             * the second band is best predicted from the first. */
+            code_noise = 0.3 * noise(&rng);
+            dopp_noise = 0.02 * noise(&rng);
+
             fprintf(out, "G%02d", ss + 1);
-            field(out, range + 0.3 * noise(&rng), 1, ' ');
+            field(out, range + code_noise, 1, ' ');
             field(out, range * f1 / c + 1000.0 * (ss + 1), l1_present,
                 (char)('0' + (int)(s1 / 6)));
-            field(out, -rate * f1 / c + 0.02 * noise(&rng), 1, ' ');
+            field(out, -rate * f1 / c + dopp_noise, 1, ' ');
             /* S1C has SSIs, but must not be its own SSI reference. */
             field(out, s1, 1, (char)('0' + (int)(s1 / 6)));
-            field(out, range + 0.4 * noise(&rng), 1, ' ');
+            field(out, range + code_noise + 0.01 * noise(&rng), 1, ' ');
             field(out, range * f2 / c - 2000.0 * (ss + 1), 1,
                 (char)('0' + (int)(s2 / 6)));
-            field(out, -rate * f2 / c + 0.02 * noise(&rng), 1, ' ');
+            field(out, (-rate * f1 / c + dopp_noise) * f2 / f1, 1, ' ');
             field(out, s2, 1, ' ');
             fputc('\n', out);
         }
@@ -239,6 +244,7 @@ static void check_modes(void)
     unsigned char *buf;
     size_t len;
     int n, ii, kinds[4] = {0, 0, 0, 0}, ssi_refs = 0, self_refs = 0;
+    int code_refs = 0, dopp_refs = 0, long_chains = 0;
 
     buf = read_file(raw_path, &len);
     ok(buf != NULL, "read digest-free SOC2 file");
@@ -258,9 +264,27 @@ static void check_modes(void)
         kinds[mode & 3]++;
         ssi_refs += (mode >> 2) != 0;
         self_refs += code && (mode >> 2) == (uint64_t)(code - codes) / 4 + 1;
+        if ((mode & 3) == 1)
+        {
+            const unsigned char *payload = buf + chunks[ii].payload;
+            uint64_t ref, ssi_len = uleb(&pp);
+            pp += ssi_len;
+            ref = uleb(&pp);
+            code_refs += !memcmp(payload + 4, "C2W", 3) && ref == 0;
+            if (!memcmp(payload + 4, "D2W", 3) && ref == 2)
+            {
+                dopp_refs++;
+                long_chains += !memcmp(payload, "G01", 3);
+            }
+        }
     }
     ok(kinds[1] > 0, "value predictors used (%d chunks)", kinds[1]);
     ok(kinds[2] > 0, "rate predictors used (%d chunks)", kinds[2]);
+    ok(code_refs > 0, "C2W predicted from C1C (%d chunks)", code_refs);
+    ok(dopp_refs == N_SATS - 1, "D2W predicted from D1C (%d chunks)", dopp_refs);
+    /* G01's reference phase is L2W, so D1C is predicted from L1C, which is
+     * predicted from L2W; D2W from D1C would be a third step. */
+    ok(long_chains == 0, "prediction chains are at most two steps");
     ok(ssi_refs > 0, "SSI references used (%d chunks)", ssi_refs);
     ok(self_refs == 0, "no chunk is its own SSI reference (%d are)", self_refs);
     free(buf);

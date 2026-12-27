@@ -197,12 +197,13 @@ contains flags 2 through 5 need updating to interpret the additional
 record types.
 
 By default, observation columns are written as revision 1.1 `SOC2`
-chunks (minor version 1): each signal is predicted from a carrier phase
-of the same satellite when that is smaller, signal-strength indicators
-may be predicted from a signal-strength observation, and values use
-split Golomb-Rice blocks.  Referenced chunks are written before the
-chunks that use them.  `--socd` writes revision 1.0 `SOCD` chunks
-instead, for readers that do not support revision 1.1.
+chunks (minor version 1): each signal is predicted from another signal of
+the same satellite (a carrier phase, or for pseudoranges and Doppler
+perhaps an earlier one of the same type) when that is smaller,
+signal-strength indicators may be predicted from a signal-strength
+observation, and values use split Golomb-Rice blocks.  Referenced chunks
+are written before the chunks that use them.  `--socd` writes revision
+1.0 `SOCD` chunks instead, for readers that do not support revision 1.1.
 
 `rnx2srnx` never overwrites an existing file; it fails if the output
 file already exists.
@@ -248,11 +249,11 @@ per-tuple evaluation times.
 
 With `--soc2`, observation chunks are costed as revision 1.1 `SOC2`
 chunks instead of `SOCD`: split-Rice blocks of the tuple's sizes,
-cross-signal prediction from carrier phase, and SSI references, following
-the `SOC2` encoder guidance in `Succinct_RINEX.md`.  For each signal it
-keeps both the unpredicted and the predicted coding and counts whichever
-is smaller under each tuple.  Costing `SOC2` is several times slower than
-`SOCD`, so run large corpora with one process per file.
+cross-signal prediction, and SSI references, following the `SOC2` encoder
+guidance in `Succinct_RINEX.md`.  For each signal it keeps both the
+unpredicted and the predicted coding and counts whichever is smaller
+under each tuple.  Costing `SOC2` is several times slower than `SOCD`, so
+run large corpora with one process per file.
 
 `--fixed-order` chooses each column's delta order once, under the first
 tuple in the list, and reuses it for the rest.  This makes each later

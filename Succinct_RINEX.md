@@ -556,8 +556,11 @@ The intended uses are carrier-phase observations predicted from a
 reference carrier phase on another frequency (kind 1, `num / den` equal
 to the frequency ratio), pseudoranges predicted from carrier phase
 (kind 1, `num / den` equal to the reference's wavelength in metres per
-cycle), and Doppler predicted from the rate of a carrier phase (kind 2,
-`num / den` equal to minus the frequency ratio).
+cycle), Doppler predicted from the rate of a carrier phase (kind 2,
+`num / den` equal to minus the frequency ratio), and pseudoranges or
+Doppler predicted from another signal of the same type (kind 1,
+`num / den` equal to one for pseudoranges or the frequency ratio for
+Doppler).
 See the [encoder guidance](#soc2-guidance) below.
 
 #### <a name="soc2-packed"></a>Packed observation data and split-Rice blocks
@@ -655,6 +658,13 @@ The encoding procedure for `SOCD` applies, with these changes:
      phase.
    - Doppler `D` on band `b` from carrier phase on band `a`: kind 2,
      stencil 1 (central difference), with `num / den = -f[b] / f[a]`.
+   - A second or later pseudorange, from an earlier one: kind 1 with
+     `num / den = 1`.
+   - A second or later Doppler on band `b`, from an earlier one on band
+     `a`: kind 1 with `num / den = f[b] / f[a]`.
+     This is usually much smaller than prediction from carrier phase.
+     The earlier signal must be unpredicted, or predicted from an
+     unpredicted signal, to respect the limit on prediction chains.
    - For GLONASS FDMA signals, the frequencies depend on the
      satellite's frequency channel (from the `GLONASS SLOT / FRQ #`
      header record, or estimated from the data).
@@ -670,8 +680,9 @@ Encoders SHOULD write a satellite's referenced chunks before the chunks
 that use them, so that a sequential reader can decode them in file
 order.
 Readers that decode one observation code at a time SHOULD cache each
-satellite's decoded reference columns (usually its carrier phases) and
-reuse them for that satellite's other observation codes.
+satellite's decoded reference columns (its carrier phases, and often a
+pseudorange and a Doppler) and reuse them for that satellite's other
+observation codes.
 A reader that decodes epoch by epoch needs one satellite epoch of
 look-ahead on the reference for central-difference predictors.
 

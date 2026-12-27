@@ -783,8 +783,9 @@ static int rice_select_order(const int64_t *delta_matrix, int count,
  * satellite's reference carrier phase (the one present at the most
  * epochs) is coded without prediction; other carrier phases are
  * predicted from it, and pseudoranges and Doppler from the carrier phase
- * on their own band (or the reference).  Whether a predictor pays off is
- * decided per signal by comparing coded sizes.
+ * on their own band (or the reference) or from an earlier signal of the
+ * same type, whichever is estimated to be smaller.  Whether the planned
+ * predictor pays off is decided per signal by comparing coded sizes.
  */
 
 /* Markers in a SOC2 value sequence. */
@@ -1040,6 +1041,217 @@ static int soc2_same_band(const struct rinex_system_data *p_sys,
     return best;
 }
 
+/** Fill \a seq[] for observations \a obs[] (\a count satellite epochs) at
+ * \a scale under predictor \a pr, with reference values \a ref_vals and
+ * satellite epoch times \a t7: each entry is the scaled residual
+ * x / scale - q, or SOC2_ABSENT, or SOC2_UNPRED.  With kind 0, residuals
+ * are just x / scale.  Returns the number of residuals. */
+static int soc2_build_seq(int64_t *seq, const int64_t *obs, int count,
+    int64_t scale, const struct soc2_pred *pr, const int64_t *ref_vals,
+    const int64_t *t7)
+{
+    int kk, coded = 0;
+
+    for (kk = 0; kk < count; ++kk)
+    {
+        int64_t pp = 0;
+        int avail = 0;
+
+        if (obs[kk] == INT64_MIN)
+        {
+            seq[kk] = SOC2_ABSENT;
+            continue;
+        }
+        if (pr->kind == SRNX_PRED_VALUE && ref_vals[kk] != INT64_MIN)
+        {
+            pp = rnx_rdiv128((__int128)ref_vals[kk] * pr->num, (__int128)pr->den);
+            avail = 1;
+        }
+        else if (pr->kind == SRNX_PRED_RATE)
+        {
+            int aa = pr->stencil == 2 ? kk : kk - 1;
+            int bb = pr->stencil == 0 ? kk : kk + 1;
+            if (aa >= 0 && bb < count && ref_vals[aa] != INT64_MIN
+                && ref_vals[bb] != INT64_MIN)
+            {
+                int64_t dt = t7[bb] - t7[aa];
+                if (dt > 0 && (pr->max_span == 0 || (uint64_t)dt <= pr->max_span))
+                {
+                    avail = rnx_rate_predict(ref_vals[aa], ref_vals[bb], dt,
+                        pr->ticks, pr->num, pr->den, &pp);
+                }
+            }
+        }
+
+        if (pr->kind == SRNX_PRED_NONE)
+        {
+            seq[kk] = obs[kk] / scale;
+            coded++;
+        }
+        else if (avail)
+        {
+            seq[kk] = obs[kk] / scale - rnx_rdiv128(pp, scale);
+            coded++;
+        }
+        else
+            seq[kk] = SOC2_UNPRED;
+    }
+    return coded;
+}
+
+/** Bytes of the absent-value (0xFD) and unpredicted-value (0xFC) blocks
+ * that \a seq[] needs. */
+static size_t soc2_marker_bytes(const int64_t *seq, const int64_t *obs,
+    int count, int64_t scale)
+{
+    size_t bytes = 0;
+    int kk, run;
+
+    for (kk = 0; kk < count; kk += run)
+    {
+        int64_t marker = seq[kk];
+        run = 1;
+        if (marker != SOC2_ABSENT && marker != SOC2_UNPRED)
+            continue;
+        while (kk + run < count && seq[kk + run] == marker)
+            run++;
+        bytes += 1 + (size_t)uleb128_len((uint64_t)(run - 1));
+        if (marker == SOC2_UNPRED)
+        {
+            int jj;
+            for (jj = kk; jj < kk + run; ++jj)
+                bytes += (size_t)sleb128_len(obs[jj] / scale);
+        }
+    }
+    return bytes;
+}
+
+/** Cheap estimate, in bytes, of SOC2 packed data for \a seq[]: the
+ * residual bit lengths at the guessed delta order, plus marker blocks.
+ * \a coded and \a delta_matrix are scratch arrays with room for \a count
+ * and 8 * \a count entries. */
+static double soc2_estimate(int64_t *coded, int64_t *delta_matrix,
+    const int64_t *seq, const int64_t *obs, int count, int64_t scale)
+{
+    uint64_t est[8];
+    int ii, n_coded = 0;
+
+    for (ii = 0; ii < count; ++ii)
+        if (seq[ii] > SOC2_UNPRED)
+            coded[n_coded++] = seq[ii];
+    if (n_coded == 0)
+        return (double)soc2_marker_bytes(seq, obs, count, scale);
+    compute_delta_matrix(delta_matrix, coded, n_coded);
+    ii = rice_order_guess(delta_matrix, n_coded, est);
+    return est[ii] / 8.0 + (double)soc2_marker_bytes(seq, obs, count, scale);
+}
+
+/** The scale for SOC2 coding of \a obs[]: the greatest common divisor of
+ * the present values, or 1 if that is zero or implausibly large. */
+static int64_t soc2_scale(const int64_t *obs, int count)
+{
+    int64_t scale = 0;
+    int ii;
+
+    for (ii = 0; ii < count; ++ii)
+        if (obs[ii] != INT64_MIN)
+            scale = gcd(scale, obs[ii]);
+    return scale <= 0 || scale > 1000000 ? 1 : scale;
+}
+
+/** Nonzero if codes \a aa and \a bb are both Doppler or both pseudoranges. */
+static int soc2_same_type(const char *aa, const char *bb)
+{
+    if (aa[0] == 'D')
+        return bb[0] == 'D';
+    return (aa[0] == 'C' || aa[0] == 'P') && (bb[0] == 'C' || bb[0] == 'P');
+}
+
+/** Reconsiders the predictors in \a plans[] for the pseudoranges and
+ * Doppler of \a sv: each may instead be predicted from an earlier signal of
+ * the same type, if soc2_estimate() says that is smaller.  Pseudoranges
+ * from one satellite share noise, and Doppler shares even more, that a
+ * carrier phase does not predict.
+ *
+ * A reference always precedes its user in the order of observation codes,
+ * and is itself unpredicted or predicted from an unpredicted signal, which
+ * keeps prediction chains within the format's limit of two steps.  (The
+ * encoder may still drop a planned predictor, which only shortens them.)
+ * Returns 0, or -1 if out of memory. */
+static int soc2_plan_same_type(const struct rinex_data *data,
+    const struct rinex_satellite_data *sv,
+    const struct rinex_system_data *p_sys, int glo_chan, const int64_t *t7,
+    struct soc2_plan *plans)
+{
+    size_t count = (size_t)sv->obs_used;
+    int64_t *work, *seq, *coded, *delta_matrix;
+    int jj, kk;
+
+    work = malloc(10 * count * sizeof *work);
+    if (!work)
+        return -1;
+    seq = work;
+    coded = seq + count;
+    delta_matrix = coded + count;
+
+    for (jj = 1; jj < p_sys->n_obs; ++jj)
+    {
+        const char *code = p_sys->obs[jj];
+        const int64_t *obs;
+        double best = -1; /* negative until the planned predictor is costed */
+        int64_t scale = 1;
+
+        if (sv->start[jj] < 0)
+            continue;
+        obs = data->obs + sv->start[jj];
+
+        for (kk = 0; kk < jj; ++kk)
+        {
+            const struct soc2_pred *kk_pred = &plans[kk].pred;
+            struct soc2_pred pred = {SRNX_PRED_VALUE, 0, 1, 1, 0, 0, 0};
+            double est;
+
+            if (sv->start[kk] < 0 || !soc2_same_type(code, p_sys->obs[kk]))
+                continue;
+            if (kk_pred->kind != SRNX_PRED_NONE
+                && plans[kk_pred->ref].pred.kind != SRNX_PRED_NONE)
+                continue;
+            pred.ref = kk;
+            if (code[0] == 'D')
+            {
+                int64_t f_tgt = soc2_freq_hz(sv->id[0], code[1], glo_chan);
+                int64_t f_ref = soc2_freq_hz(sv->id[0], p_sys->obs[kk][1], glo_chan);
+                if (!f_tgt || !f_ref)
+                    continue;
+                soc2_set_ratio(&pred, f_tgt, f_ref);
+            }
+
+            if (best < 0)
+            {
+                const struct soc2_pred *planned = &plans[jj].pred;
+                scale = soc2_scale(obs, sv->obs_used);
+                soc2_build_seq(seq, obs, sv->obs_used, scale, planned,
+                    planned->kind != SRNX_PRED_NONE
+                        ? data->obs + sv->start[planned->ref] : NULL, t7);
+                best = soc2_estimate(coded, delta_matrix, seq, obs,
+                    sv->obs_used, scale) + soc2_pred_bytes(planned);
+            }
+            soc2_build_seq(seq, obs, sv->obs_used, scale, &pred,
+                data->obs + sv->start[kk], t7);
+            est = soc2_estimate(coded, delta_matrix, seq, obs,
+                sv->obs_used, scale) + soc2_pred_bytes(&pred);
+            if (est < best)
+            {
+                best = est;
+                plans[jj].pred = pred;
+            }
+        }
+    }
+
+    free(work);
+    return 0;
+}
+
 /** Plan SOC2 coding for the signals of satellite \a sv: fills \a t7[]
  * (satellite epoch times in ticks from rnx_epoch_ticks(), picoseconds if
  * \a epo2 and otherwise 1e-7 s; obs_used entries) and \a plans[]
@@ -1161,92 +1373,7 @@ static int soc2_plan_sv(const struct rinex_data *data,
     }
 
     free(present);
-    return 0;
-}
-
-/** Fill \a seq[] for observations \a obs[] (\a count satellite epochs) at
- * \a scale under predictor \a pr, with reference values \a ref_vals and
- * satellite epoch times \a t7: each entry is the scaled residual
- * x / scale - q, or SOC2_ABSENT, or SOC2_UNPRED.  With kind 0, residuals
- * are just x / scale.  Returns the number of residuals. */
-static int soc2_build_seq(int64_t *seq, const int64_t *obs, int count,
-    int64_t scale, const struct soc2_pred *pr, const int64_t *ref_vals,
-    const int64_t *t7)
-{
-    int kk, coded = 0;
-
-    for (kk = 0; kk < count; ++kk)
-    {
-        int64_t pp = 0;
-        int avail = 0;
-
-        if (obs[kk] == INT64_MIN)
-        {
-            seq[kk] = SOC2_ABSENT;
-            continue;
-        }
-        if (pr->kind == SRNX_PRED_VALUE && ref_vals[kk] != INT64_MIN)
-        {
-            pp = rnx_rdiv128((__int128)ref_vals[kk] * pr->num, (__int128)pr->den);
-            avail = 1;
-        }
-        else if (pr->kind == SRNX_PRED_RATE)
-        {
-            int aa = pr->stencil == 2 ? kk : kk - 1;
-            int bb = pr->stencil == 0 ? kk : kk + 1;
-            if (aa >= 0 && bb < count && ref_vals[aa] != INT64_MIN
-                && ref_vals[bb] != INT64_MIN)
-            {
-                int64_t dt = t7[bb] - t7[aa];
-                if (dt > 0 && (pr->max_span == 0 || (uint64_t)dt <= pr->max_span))
-                {
-                    avail = rnx_rate_predict(ref_vals[aa], ref_vals[bb], dt,
-                        pr->ticks, pr->num, pr->den, &pp);
-                }
-            }
-        }
-
-        if (pr->kind == SRNX_PRED_NONE)
-        {
-            seq[kk] = obs[kk] / scale;
-            coded++;
-        }
-        else if (avail)
-        {
-            seq[kk] = obs[kk] / scale - rnx_rdiv128(pp, scale);
-            coded++;
-        }
-        else
-            seq[kk] = SOC2_UNPRED;
-    }
-    return coded;
-}
-
-/** Bytes of the absent-value (0xFD) and unpredicted-value (0xFC) blocks
- * that \a seq[] needs. */
-static size_t soc2_marker_bytes(const int64_t *seq, const int64_t *obs,
-    int count, int64_t scale)
-{
-    size_t bytes = 0;
-    int kk, run;
-
-    for (kk = 0; kk < count; kk += run)
-    {
-        int64_t marker = seq[kk];
-        run = 1;
-        if (marker != SOC2_ABSENT && marker != SOC2_UNPRED)
-            continue;
-        while (kk + run < count && seq[kk + run] == marker)
-            run++;
-        bytes += 1 + (size_t)uleb128_len((uint64_t)(run - 1));
-        if (marker == SOC2_UNPRED)
-        {
-            int jj;
-            for (jj = kk; jj < kk + run; ++jj)
-                bytes += (size_t)sleb128_len(obs[jj] / scale);
-        }
-    }
-    return bytes;
+    return soc2_plan_same_type(data, sv, p_sys, glo_chan, t7, plans);
 }
 
 #if !defined(RNX2SRNX_SEARCH)
@@ -2372,24 +2499,6 @@ static void encode_soc2_packed(struct wbuf *out, struct rnx2srnx_scratch *scratc
     wbuf_free(&packed);
 }
 
-/** Cheap estimate, in bytes, of SOC2 packed data for \a seq[]: the
- * residual bit lengths at the guessed delta order, plus marker blocks. */
-static double soc2_estimate(struct rnx2srnx_scratch *scratch,
-    const int64_t *seq, const int64_t *obs, int count, int64_t scale)
-{
-    uint64_t est[8];
-    int ii, n_coded = 0;
-
-    for (ii = 0; ii < count; ++ii)
-        if (seq[ii] > SOC2_UNPRED)
-            scratch->present_scaled[n_coded++] = seq[ii];
-    if (n_coded == 0)
-        return (double)soc2_marker_bytes(seq, obs, count, scale);
-    compute_delta_matrix(scratch->delta_matrix, scratch->present_scaled, n_coded);
-    ii = rice_order_guess(scratch->delta_matrix, n_coded, est);
-    return est[ii] / 8.0 + (double)soc2_marker_bytes(seq, obs, count, scale);
-}
-
 /** Write a ULEB128-length-prefixed RLE of \a sym[] over \a n_sym symbols. */
 static void wbuf_rle_symbols(struct wbuf *wb, const unsigned char *sym,
     int count, int n_sym)
@@ -2447,12 +2556,7 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
     memcpy(obs_name, sv->id, 3);
     memcpy(obs_name + 4, p_sys->obs[sig_idx], 3);
 
-    obs_gcd = 0;
-    for (ii = 0; ii < obs_count; ++ii)
-        if (obs_arr[ii] != INT64_MIN)
-            obs_gcd = gcd(obs_gcd, obs_arr[ii]);
-    if (obs_gcd <= 0 || obs_gcd > 1000000)
-        obs_gcd = 1;
+    obs_gcd = soc2_scale(obs_arr, obs_count);
 
     /* SSI coding: plain, or against the planned S observation. */
     sym = (unsigned char *)xrealloc(NULL, (size_t)obs_count);
@@ -2490,7 +2594,8 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
     {
         double est[2];
         for (ii = 0; ii < 2; ++ii)
-            est[ii] = soc2_estimate(scratch, scratch->seq + (size_t)ii * scratch->cap,
+            est[ii] = soc2_estimate(scratch->present_scaled,
+                scratch->delta_matrix, scratch->seq + (size_t)ii * scratch->cap,
                 obs_arr, obs_count, obs_gcd) + soc2_pred_bytes(pred[ii]);
         if (est[1] < est[0] * (1 - g_pred_margin))
             coded[0] = 0;
