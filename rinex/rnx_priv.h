@@ -44,10 +44,16 @@ static const int rnx_rice_block_sizes[RNX_N_BLOCK_SIZES] = {
 #define SRNX_BLOCK_RESET   0xFB
 #define SRNX_BLOCK_UNPRED  0xFC
 
-/* SOC2 predictor kinds and Doppler stencils. */
+/* SOC2 and SOC3 predictor kinds and Doppler stencils. */
 #define SRNX_PRED_NONE  0
 #define SRNX_PRED_VALUE 1
 #define SRNX_PRED_RATE  2
+/* SOC3 kinds that use a receiver clock column from the RCLK chunk. */
+#define SRNX_PRED_CLOCK 3
+#define SRNX_PRED_RATE_CLOCK 4
+
+/** Most columns that an RCLK chunk may have. */
+#define SRNX_MAX_CLOCKS 16
 
 /** Exact floor(\a un / \a ud).  Most SOC2 predictions fit 64-bit hardware
  * division; the rest use a double-precision estimate corrected by an
@@ -101,6 +107,112 @@ static inline int64_t rnx_rdiv128(__int128 num, __int128 den)
     ud = (unsigned __int128)den;
     qq = rnx_udiv128(un + ud / 2, ud);
     return (int64_t)(neg ? -qq : qq);
+}
+
+/** Bits of a SOC3 encoding schema above the delta order. */
+#define SOC3_SCHEMA_SCALE   8
+#define SOC3_SCHEMA_FILTER 16
+#define SOC3_SCHEMA_LIMIT  32
+
+/* SOC3 blocks and tokens.
+ *
+ * A block has a shift s and a table.  The low s bits of each ZigZag value u
+ * are stored as in split-Rice blocks, and v = u >> s as a token: v itself if
+ * it is less than RNX_TANS_DIRECT, else one of RNX_TANS_BUCKETS ranges that
+ * double in size, with v's place in the range in as many raw bits, else
+ * RNX_TANS_ESCAPE, with v - RNX_TANS_ESCAPED as a ULEB128 after the block's
+ * low bits.  Tokens are coded by tANS, whose states carry over from block to
+ * block, with RNX_TANS_LANES(n) interleaved states for n values. */
+#define RNX_TANS_LOG 9
+#define RNX_TANS_SIZE (1 << RNX_TANS_LOG)
+#define RNX_TANS_STEP (RNX_TANS_SIZE / 2 + RNX_TANS_SIZE / 8 + 3)
+#define RNX_TANS_TABLES 32
+#define RNX_TANS_DIRECT 12
+#define RNX_TANS_BUCKETS 6
+#define RNX_TANS_ESCAPE (RNX_TANS_DIRECT + RNX_TANS_BUCKETS)
+#define RNX_TANS_TOKENS (RNX_TANS_ESCAPE + 1)
+#define RNX_TANS_ESCAPED (RNX_TANS_DIRECT - 1 + (1 << RNX_TANS_BUCKETS))
+#define RNX_TANS_LANES(n) ((n) < 4096 ? 2 : 4)
+
+/* A block's size code, in the high 3 bits of its first byte, is an index in
+ * rnx_rice_block_sizes[] or this, for all of the values that are left (at
+ * most RNX_MAX_RICE_BLOCK).  The low 5 bits are the shift.  The second byte
+ * is the table. */
+#define RNX_TANS_REST 7
+
+/* A decoding table's entry for a state: the least v for its token, how many
+ * raw bits to add to that, how many bits to add to the next state, the sum
+ * of these two, and the least next state. */
+#define RNX_TANS_ENTRY(next, bits, raw, base) \
+    ((uint32_t)(next) << 21 | (uint32_t)((bits) + (raw)) << 16 \
+        | (uint32_t)(bits) << 12 | (uint32_t)(raw) << 8 | (uint32_t)(base))
+#define RNX_TANS_BASE(ee) ((ee) & 0xFF)
+#define RNX_TANS_RAW(ee) ((ee) >> 8 & 0xF)
+#define RNX_TANS_BITS(ee) ((ee) >> 12 & 0xF)
+#define RNX_TANS_TOTAL(ee) ((ee) >> 16 & 0x1F)
+#define RNX_TANS_NEXT(ee) ((ee) >> 21)
+
+extern const uint16_t rnx_tans_freq[RNX_TANS_TABLES][RNX_TANS_TOKENS];
+
+/** Returns the decoding tables, building them on the first call. */
+const uint32_t (*rnx_tans_tables(void))[RNX_TANS_SIZE];
+
+/** Largest numerator and denominator of a SOC3 scale. */
+#define SOC3_SCALE_MAX_NUM 1000000000
+#define SOC3_SCALE_MAX_DEN 1000000
+
+/** A SOC3 scale: scaled value k stands for k * num / den, rounded
+ * to the nearest integer. */
+struct rnx_rational
+{
+    int64_t num;
+    int64_t den;
+    int     even; /**< ties go to the even integer, not away from zero */
+};
+
+/** Limits for the weights and #bits of struct rnx_filter, so that its sums
+ * fit in 64 bits. */
+#define RNX_FILTER_MAX_WEIGHT 4096
+#define RNX_FILTER_MAX_BITS   40
+
+/** A SOC3 filter, which predicts each last-level delta from the three
+ * before it. */
+struct rnx_filter
+{
+    int64_t weight[3]; /**< in units of 1/64, latest delta first */
+    int64_t past[3];   /**< latest first; zero for those out of range */
+    int     bits;      /**< deltas of magnitude 2^bits or more are ignored */
+};
+
+/** Returns the prediction for the next delta. */
+static inline int64_t rnx_filter_predict(const struct rnx_filter *filter)
+{
+    return (filter->weight[0] * filter->past[0]
+        + filter->weight[1] * filter->past[1]
+        + filter->weight[2] * filter->past[2] + 32) >> 6;
+}
+
+/** Records \a delta as the latest one. */
+static inline void rnx_filter_update(struct rnx_filter *filter, int64_t delta)
+{
+    int64_t limit = (int64_t)1 << filter->bits;
+
+    filter->past[2] = filter->past[1];
+    filter->past[1] = filter->past[0];
+    filter->past[0] = delta < limit && delta > -limit ? delta : 0;
+}
+
+/** Returns the value that scaled value \a val stands for with \a rs. */
+static inline int64_t rnx_rational_value(const struct rnx_rational *rs, int64_t val)
+{
+    __int128 prod = (__int128)val * rs->num;
+    int64_t res = rnx_rdiv128(prod, rs->den);
+
+    /* rnx_rdiv128() moved a tie to an odd value away from zero. */
+    if (rs->even && (res & 1)
+        && (prod < 0 ? -prod : prod) % rs->den * 2 == rs->den)
+        res += prod < 0 ? 1 : -1;
+    return res;
 }
 
 /** Largest denominator that struct rnx_ratio supports. */
@@ -179,8 +291,8 @@ static inline int64_t rnx_days_from_civil(int yy, int mm, int dd)
 }
 
 /** Timestamp of \a ep in units of 1e-7 s, continuous across days (two-digit
- * years are interpreted as in RINEX 2).  SOC2 rate predictors use differences
- * of these.  Every day counts as 86400 s, even if it had a leap second, as
+ * years are interpreted as in RINEX 2).  Rate predictors use differences of
+ * these.  Every day counts as 86400 s, even if it had a leap second, as
  * Succinct_RINEX.md says: 23:59:60 is the same time as the next 00:00:00. */
 static inline int64_t rnx_epoch_time_e7(const struct rinex_epoch *ep)
 {
@@ -205,7 +317,7 @@ static inline __int128 rnx_epoch_time_ps(const struct rinex_epoch *ep)
     return (__int128)rnx_epoch_time_e7(ep) * 100000 + ep->sec_ps;
 }
 
-/** Timestamp of \a ep in SOC2 rate-predictor ticks: rnx_epoch_time_e7() if
+/** Timestamp of \a ep in rate-predictor ticks: rnx_epoch_time_e7() if
  * \a pico is zero, else picoseconds since \a t0_ps.  Only differences of
  * these matter.  With \a pico, rnx_epoch_ps_span_ok() must have accepted
  * the epochs, and \a t0_ps must be the exact rnx_epoch_time_ps() of one of

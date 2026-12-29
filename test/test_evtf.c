@@ -968,6 +968,10 @@ static void test_scan_file_end(void)
             "SOC2\xeG01\0C1C\0\0\0\0\0\1\x80", "SOC2 chunk at offset " },
         { "SOC2, unknown predictor kind", 19,
             "SOC2\xeG01\0C1C\0\0\0\3\0\1\0", "SOC2 chunk at offset " },
+        { "SOC3, LLIs past the end", 15, "SOC3\xaG01\0C1C\0\0\x7f",
+            "SOC3 chunk at offset " },
+        { "SOC3, unterminated schema", 18,
+            "SOC3\xdG01\0C1C\0\0\0\0\0\x80", "SOC3 chunk at offset " },
         { "SOCD, SSIs past the end", 16, "SOCD\xbG01\0C1C\0\0\0\x7f",
             "SOCD chunk at offset " },
         { "SOCD, matrix past the end", 19, "SOCD\xeG01\0C1C\0\0\0\0\2\0\0",
@@ -977,6 +981,8 @@ static void test_scan_file_end(void)
         { "restarts before a bad chunk", 21,
             "EPO2\xb\1\0\0\xe9\xad\xd3\x9\0\0\0\0SOC2\x80",
             "Restarts (flag 1): 1\n" },
+        { "RCLK, unterminated count", 6, "RCLK\1\x80",
+            "RCLK chunk at offset " },
     };
     size_t page = (size_t)sysconf(_SC_PAGESIZE), used, pad, ii;
     char *bytes = malloc(page), cmd[2048];

@@ -48,7 +48,7 @@ struct srnx_system_info
 };
 
 /** srnx_column is a fully decoded observation column, cached by its
- * reader so that SOC2 chunks predicted from it need not decode it again.
+ * reader so that chunks predicted from it need not decode it again.
  */
 struct srnx_column
 {
@@ -123,16 +123,26 @@ struct srnx_reader
      */
     struct srnx_system_info sys_info[33];
 
-    /** Decoded columns cached for SOC2 predictions and SSI references,
+    /** Decoded columns cached for predictions and SSI references,
      * hashed by satellite and observation index. */
     struct srnx_column *columns[64];
 
-    /** Epoch timestamps in ticks (from rnx_epoch_ticks()) for SOC2 rate
+    /** Chunks that srnx_prepare_columns() has started to decode. */
+    struct soc_fields *prepared;
+
+    /** Epoch timestamps in ticks (from rnx_epoch_ticks()) for rate
      * predictors, or NULL until first needed. */
     int64_t *epoch_ticks;
 
     /** Number of entries in #epoch_ticks. */
     size_t epoch_ticks_len;
+
+    /** Receiver clock columns from the RCLK chunk, one after another with
+     * #epoch_ticks_len values each, or NULL until first needed. */
+    int64_t *clocks;
+
+    /** Number of columns in #clocks. */
+    int n_clocks;
 
     /** Nonzero if the epochs are in an EPO2 chunk (picosecond times)
      * rather than EPOC; valid after srnx_get_epochs() succeeds. */
@@ -189,21 +199,21 @@ struct srnx_obs_reader
      */
     int64_t delta[8];
 
-    /** For a SOC2 chunk: every decoded observation value (#n_values
+    /** For a SOC2 or SOC3 chunk: every decoded observation value (#n_values
      * entries, INT64_MIN when absent); NULL for a SOCD chunk, which is
      * decoded incrementally into #obs instead. */
     int64_t *column;
 
-    /** For a SOC2 chunk: next index into #column. */
+    /** For a SOC2 or SOC3 chunk: next index into #column. */
     uint64_t column_idx;
 
-    /** For a SOC2 chunk: predictor kind. */
-    int soc2_kind;
+    /** For a SOC2 or SOC3 chunk: predictor kind. */
+    int pred_kind;
 
-    /** For a SOC2 chunk: 1 + the SSI reference's observation index, or 0. */
+    /** For a SOC2 or SOC3 chunk: 1 + the SSI reference's observation index, or 0. */
     int ssi_ref;
 
-    /** For a SOC2 chunk: offset of the SSI RLE's length, relative to
+    /** For a SOC2 or SOC3 chunk: offset of the SSI RLE's length, relative to
      * \a parent->data. */
     uint64_t ssi_offset;
 
@@ -752,6 +762,8 @@ bad_field:
     return SRNX_CORRUPT;
 }
 
+static void srnx_drop_prepared(struct srnx_reader *srnx);
+
 /* Doc comment in rnx_priv.h. */
 struct srnx_reader *srnx_reset(struct srnx_reader **p_srnx)
 {
@@ -782,7 +794,9 @@ struct srnx_reader *srnx_reset(struct srnx_reader **p_srnx)
                 free(col);
             }
         }
+        srnx_drop_prepared(srnx);
         free(srnx->epoch_ticks);
+        free(srnx->clocks);
     }
     else
     {
@@ -1367,7 +1381,7 @@ int srnx_get_epochs(
     if (res == SRNX_NO_CHUNK)
     {
         /* This means no epochs, if nothing depends on them. */
-        if (srnx_has_any_chunk(srnx, "EPO2EPOCEVTFSATESOC2SOCD"))
+        if (srnx_has_any_chunk(srnx, "EPO2EPOCEVTFRCLKSATESOC3SOC2SOCD"))
         {
             srnx_errorf(srnx, "missing epoch chunk");
             return SRNX_CORRUPT;
@@ -1802,7 +1816,7 @@ static int64_t srnx_find_socd(
             return SRNX_UNKNOWN_CODE;
         }
 
-        /* Validate SOCD or SOC2 block is for the expected SV and observation. */
+        /* Validate SOCD, SOC2 or SOC3 block is for the expected SV and observation. */
         if (s64 < -sate_offset
             || s64 > (int64_t)srnx->data_size - 5 - sate_offset)
         {
@@ -1812,9 +1826,10 @@ static int64_t srnx_find_socd(
         }
         s64 += sate_offset;
         payload = srnx->data + s64;
-        if (memcmp(payload, "SOCD", 4) && memcmp(payload, "SOC2", 4))
+        if (memcmp(payload, "SOCD", 4) && memcmp(payload, "SOC2", 4)
+            && memcmp(payload, "SOC3", 4))
         {
-            srnx_errorf(srnx, "expected SOCD or SOC2 at %"PRId64" but got '\\x%02x%02x%02x%02x' (%.4s)",
+            srnx_errorf(srnx, "expected SOCD, SOC2 or SOC3 at %"PRId64" but got '\\x%02x%02x%02x%02x' (%.4s)",
                 s64, payload[0], payload[1], payload[2], payload[3], payload);
             return SRNX_CORRUPT;
         }
@@ -1881,10 +1896,11 @@ static int srnx_open_obs_internal(
     struct srnx_satellite_name name,
     int obs_idx,
     int depth,
+    struct soc_fields *parse,
     struct srnx_obs_reader **p_rdr
 );
 
-/** Allocates \a *p_rdr if it is NULL, else releases its SOC2 column;
+/** Allocates \a *p_rdr if it is NULL, else releases its column;
  * then zeroes it.
  */
 static int obs_reader_reset(
@@ -1909,8 +1925,8 @@ static int obs_reader_reset(
     return 0;
 }
 
-/** SOC2 predictor fields; see the SOC2 section of Succinct_RINEX.md. */
-struct soc2_pred
+/** Predictor fields of a SOC2 or SOC3 chunk; see Succinct_RINEX.md. */
+struct soc_pred
 {
     int kind;
     int ref;
@@ -1921,9 +1937,90 @@ struct soc2_pred
 
     /** Computes predictions, reduced to the observation's scale. */
     struct rnx_predictor calc;
+
+    /** Receiver clock to add to rate predictions, for each satellite
+     * epoch, or NULL. */
+    const int64_t *clock;
+
+    /** Computes the clock's part of a rate prediction. */
+    struct rnx_predictor clock_calc;
 };
 
-/** Computes the SOC2 prediction for satellite epoch \a kk.
+/** The packed values of a SOC3 chunk or of an RCLK column. */
+struct soc3_values
+{
+    /** Number of values, including those in gaps. */
+    uint64_t n_values;
+
+    /** Where the list of gaps is, and how many there are. */
+    const char *gaps;
+    uint64_t n_gaps;
+
+    /** Where the unpredicted values are, and how many there are. */
+    const char *unpred;
+    uint64_t n_unpred;
+
+    /** Number of coded values: those neither in gaps nor unpredicted. */
+    uint64_t n_coded;
+
+    /** The blocks and then the tokens of the coded values. */
+    const char *data, *data_end;
+
+    struct rnx_rational scale;
+
+    /** Is there a filter? */
+    int filtered;
+    struct rnx_filter filter;
+
+    /** Delta coding order and decoder state. */
+    int order;
+    int64_t state[8];
+};
+
+/** The fields of a SOC2 or SOC3 chunk from soc_parse(). */
+struct soc_fields
+{
+    /** Next in srnx_reader.prepared. */
+    struct soc_fields *next;
+
+    struct srnx_satellite_name name;
+    int obs_idx;
+
+    /** Is this a SOC3 chunk? */
+    int soc3;
+
+    /** File offsets of the chunk, its LLIs and its SSIs. */
+    int64_t chunk_offset;
+    uint64_t lli_offset, ssi_offset;
+
+    /** 1 + the SSI reference's observation index, or 0. */
+    int ssi_ref;
+
+    /** The predictor, apart from its struct rnx_predictor members.  If
+     * #clock_den is not zero, there is also a clock column, and then
+     * kind 0 here is for predictor kind 3. */
+    struct soc_pred pr;
+    uint64_t clock_idx, clock_den;
+    int64_t clock_num;
+
+    /** Number of satellite epochs. */
+    uint64_t n_values;
+
+    /** For SOC2: the scale, delta coding order and decoder state, and
+     * the blocks. */
+    uint64_t scale;
+    int order;
+    int64_t state[8];
+    const char *data, *data_end;
+
+    /** For SOC3: the packed values. */
+    struct soc3_values packed;
+
+    /** NULL; or, for SOC3, the values from soc3_decode_coded(). */
+    int64_t *column;
+};
+
+/** Computes the prediction for satellite epoch \a kk.
  *
  * \param[in,out] pr Predictor (kind SRNX_PRED_VALUE or SRNX_PRED_RATE).
  * \param[in] ref Reference values for all \a count satellite epochs.
@@ -1934,8 +2031,8 @@ struct soc2_pred
  * \param[out] p_q Receives the prediction reduced to the scale.
  * \returns Nonzero if a prediction is available at \a kk.
  */
-static inline int soc2_predict(
-    struct soc2_pred *pr,
+static inline int soc_predict(
+    struct soc_pred *pr,
     const int64_t *ref,
     const int64_t *tt,
     uint64_t count,
@@ -1964,7 +2061,16 @@ static inline int soc2_predict(
         dt = tt[bb] - tt[aa];
         if (dt <= 0 || (pr->max_span && (uint64_t)dt > pr->max_span))
             return 0;
-        return rnx_predict_rate(&pr->calc, ref[aa], ref[bb], dt, p_q);
+        if (!rnx_predict_rate(&pr->calc, ref[aa], ref[bb], dt, p_q))
+            return 0;
+        if (pr->clock)
+        {
+            if (pr->clock[kk] == INT64_MIN)
+                return 0;
+            *p_q = (int64_t)((uint64_t)*p_q
+                + (uint64_t)rnx_predict_value(&pr->clock_calc, pr->clock[kk]));
+        }
+        return 1;
     }
 }
 
@@ -1986,7 +2092,7 @@ static int64_t soc2_undelta(int64_t *state, int order, int64_t delta)
 /** Converts \a n last-level deltas in \a vals[] to values in place,
  * advancing the order-\a order delta decoder \a state.
  */
-static void soc2_undelta_block(int64_t *state, int order, int64_t *vals, int n)
+static void soc_undelta_block(int64_t *state, int order, int64_t *vals, int n)
 {
     uint64_t y0, y1, y2, y3, y4, y5, y6;
     int ii;
@@ -2141,7 +2247,7 @@ static int srnx_column_values(
     {
         if (depth >= 2 && col->kind != SRNX_PRED_NONE)
         {
-            srnx_errorf(srnx, "SOC2 prediction chain too long for %.3s",
+            srnx_errorf(srnx, "prediction chain too long for %.3s",
                 name.name);
             return SRNX_CORRUPT;
         }
@@ -2149,7 +2255,7 @@ static int srnx_column_values(
         return 0;
     }
 
-    res = srnx_open_obs_internal(srnx, name, obs_idx, depth, &rdr);
+    res = srnx_open_obs_internal(srnx, name, obs_idx, depth, NULL, &rdr);
     if (res)
     {
         srnx_free_obs_reader(rdr);
@@ -2168,7 +2274,7 @@ static int srnx_column_values(
     col->n_values = rdr->n_values;
     if (rdr->column)
     {
-        col->kind = rdr->soc2_kind;
+        col->kind = rdr->pred_kind;
         col->values = rdr->column;
         rdr->column = NULL;
     }
@@ -2196,21 +2302,10 @@ static int srnx_column_values(
     return 0;
 }
 
-/** Fills \a *p_t7 with the times (in ticks from rnx_epoch_ticks()) of
- * the \a n_values epochs in which satellite \a name is present.  The
- * caller frees \a *p_t7.
- */
-static int srnx_satellite_times(
-    struct srnx_reader *srnx,
-    struct srnx_satellite_name name,
-    uint64_t n_values,
-    int64_t **p_t7
-)
+/** Decodes the epochs into \a srnx->epoch_ticks, if that is not done. */
+static int srnx_load_ticks(struct srnx_reader *srnx)
 {
-    struct rinex_range *runs = NULL;
-    int64_t *t7;
-    uint64_t kk;
-    int res, n_runs = 0, alloc = 0, obs_count = 0, s_idx, ii, ei;
+    int res;
 
     if (!srnx->epoch_ticks)
     {
@@ -2237,6 +2332,25 @@ static int srnx_satellite_times(
         srnx->epoch_ticks_len = n_epochs;
         free(epochs);
     }
+    return 0;
+}
+
+/** Fills \a *p_vals with the entries of \a column, which has one for each
+ * epoch (as many as \a srnx->epoch_ticks), at the \a n_values epochs in
+ * which satellite \a name is present.  The caller frees \a *p_vals.
+ */
+static int srnx_satellite_epochs(
+    struct srnx_reader *srnx,
+    struct srnx_satellite_name name,
+    uint64_t n_values,
+    const int64_t *column,
+    int64_t **p_vals
+)
+{
+    struct rinex_range *runs = NULL;
+    int64_t *vals;
+    uint64_t kk;
+    int res, n_runs = 0, alloc = 0, obs_count = 0, s_idx, ii, ei;
 
     s_idx = srnx->sys_idx[name.name[0] & 31];
     res = srnx_get_presence_runs(srnx, name,
@@ -2255,11 +2369,11 @@ static int srnx_satellite_times(
         return SRNX_CORRUPT;
     }
 
-    t7 = malloc(n_values * sizeof *t7);
-    if (!t7)
+    vals = malloc(n_values * sizeof *vals);
+    if (!vals)
     {
         free(runs);
-        srnx_errorf(srnx, "allocation failed for satellite epoch times");
+        srnx_errorf(srnx, "allocation failed for satellite epochs");
         return ENOMEM;
     }
     for (ii = 0, kk = 0; ii < n_runs; ++ii)
@@ -2269,16 +2383,32 @@ static int srnx_satellite_times(
             if (ei < 0 || (size_t)ei >= srnx->epoch_ticks_len)
             {
                 free(runs);
-                free(t7);
+                free(vals);
                 srnx_errorf(srnx, "SATE presence for %.3s exceeds EPOC", name.name);
                 return SRNX_CORRUPT;
             }
-            t7[kk++] = srnx->epoch_ticks[ei];
+            vals[kk++] = column[ei];
         }
     }
     free(runs);
-    *p_t7 = t7;
+    *p_vals = vals;
     return 0;
+}
+
+/** Fills \a *p_t7 with the times (in ticks from rnx_epoch_ticks()) of
+ * the \a n_values epochs in which satellite \a name is present.  The
+ * caller frees \a *p_t7.
+ */
+static int srnx_satellite_times(
+    struct srnx_reader *srnx,
+    struct srnx_satellite_name name,
+    uint64_t n_values,
+    int64_t **p_t7
+)
+{
+    int res = srnx_load_ticks(srnx);
+    return res ? res : srnx_satellite_epochs(srnx, name, n_values,
+        srnx->epoch_ticks, p_t7);
 }
 
 /** Finds where the unary quotients of a split-Rice block end.
@@ -2363,7 +2493,7 @@ static int soc2_decode_blocks(
     int order,
     int64_t *state,
     int64_t scale,
-    struct soc2_pred *pr,
+    struct soc_pred *pr,
     const int64_t *ref,
     const int64_t *t7
 )
@@ -2375,10 +2505,11 @@ static int soc2_decode_blocks(
     int ii;
 
 #define SOC2_EMIT(dd) do { \
-        int64_t yy_ = soc2_undelta(state, order, (dd)); \
+        int64_t yy_ = (dd); \
+        yy_ = soc2_undelta(state, order, yy_); \
         if (pr->kind != SRNX_PRED_NONE) \
         { \
-            if (!soc2_predict(pr, ref, t7, n_values, kk, &qq_pred)) \
+            if (!soc_predict(pr, ref, t7, n_values, kk, &qq_pred)) \
                 goto no_prediction; \
             yy_ = (int64_t)((uint64_t)yy_ + (uint64_t)qq_pred); \
         } \
@@ -2416,7 +2547,7 @@ static int soc2_decode_blocks(
                 {
                     int64_t value = sleb128(&data);
                     if (data > end
-                        || soc2_predict(pr, ref, t7, n_values, kk, &qq_pred))
+                        || soc_predict(pr, ref, t7, n_values, kk, &qq_pred))
                         goto corrupt;
                     column[kk++] = (int64_t)((uint64_t)value * (uint64_t)scale);
                 }
@@ -2476,7 +2607,7 @@ static int soc2_decode_blocks(
                 goto corrupt; /* value would not fit in 64 bits */
 
             /* Undelta the block, then add predictions and scale. */
-            soc2_undelta_block(state, order, rem, mm);
+            soc_undelta_block(state, order, rem, mm);
             if (pr->kind == SRNX_PRED_NONE)
             {
                 for (ii = 0; ii < mm; ++ii)
@@ -2497,7 +2628,7 @@ static int soc2_decode_blocks(
             {
                 for (ii = 0; ii < mm; ++ii)
                 {
-                    if (!soc2_predict(pr, ref, t7, n_values, kk + ii, &qq_pred))
+                    if (!soc_predict(pr, ref, t7, n_values, kk + ii, &qq_pred))
                     {
                         kk += ii;
                         goto no_prediction;
@@ -2528,109 +2659,704 @@ corrupt:
     return SRNX_CORRUPT;
 }
 
-/** Opens and completely decodes a SOC2 chunk.
+/* ---- SOC3 packed values ----
  *
- * \a rptr points just past the chunk's LLIs, and \a payload_end at the
- * end of its payload.
+ * The coded values are decoded to the end of their column, then moved from
+ * there to their places between the gaps, where any predictions and the
+ * scale are applied.
  */
-static int soc2_open(
+
+/** Reads the fields before the blocks of the packed values from \a rptr to
+ * \a end into \a sv, whose n_values the caller has set.  Only a signal
+ * with a predictor, as \a predicted says, can have unpredicted values.
+ * Returns nonzero if the fields are invalid. */
+static int soc3_read_fields(struct soc3_values *sv, const char *rptr,
+    const char *end, int predicted)
+{
+    uint64_t schema, num, den, bits, val, ii;
+    int64_t value;
+
+    if (epoc_uleb128(&rptr, end, &schema) || schema >= SOC3_SCHEMA_LIMIT)
+        return 1;
+    sv->order = (int)(schema & 7);
+    sv->scale.num = sv->scale.den = 1;
+    if (schema & SOC3_SCHEMA_SCALE)
+    {
+        if (epoc_uleb128(&rptr, end, &num) || epoc_uleb128(&rptr, end, &den)
+            || num == 0 || num > SOC3_SCALE_MAX_NUM
+            || den < 2 || den / 2 > SOC3_SCALE_MAX_DEN)
+            return 1;
+        sv->scale.num = (int64_t)num;
+        sv->scale.den = (int64_t)(den / 2);
+        sv->scale.even = (int)(den & 1);
+    }
+    sv->filtered = (schema & SOC3_SCHEMA_FILTER) != 0;
+    if (sv->filtered)
+    {
+        for (ii = 0; ii < 3; ++ii)
+        {
+            int64_t weight;
+            if (epoc_sleb128(&rptr, end, &weight)
+                || weight > RNX_FILTER_MAX_WEIGHT
+                || weight < -RNX_FILTER_MAX_WEIGHT)
+                return 1;
+            sv->filter.weight[ii] = weight;
+        }
+        if (epoc_uleb128(&rptr, end, &bits) || bits > RNX_FILTER_MAX_BITS)
+            return 1;
+        sv->filter.bits = (int)bits;
+    }
+
+    /* Check the gaps, so that soc3_place() need not. */
+    sv->n_coded = sv->n_values;
+    if (epoc_uleb128(&rptr, end, &sv->n_gaps))
+        return 1;
+    sv->gaps = rptr;
+    val = sv->n_values;
+    for (ii = 0; ii < sv->n_gaps; ++ii)
+    {
+        uint64_t before, len;
+        if (epoc_uleb128(&rptr, end, &before) || epoc_uleb128(&rptr, end, &len)
+            || before >= val || len >= val - before)
+            return 1;
+        val -= before + len + 1;
+        sv->n_coded -= len + 1;
+    }
+
+    if (predicted)
+    {
+        if (epoc_uleb128(&rptr, end, &sv->n_unpred) || sv->n_unpred > sv->n_coded)
+            return 1;
+        sv->n_coded -= sv->n_unpred;
+        sv->unpred = rptr;
+        for (ii = 0; ii < sv->n_unpred; ++ii)
+            if (epoc_sleb128(&rptr, end, &value))
+                return 1;
+    }
+    sv->data = rptr;
+    sv->data_end = end;
+    return 0;
+}
+
+/* Input position in the tokens of a column. */
+struct tans_input
+{
+    const char *data;
+    size_t len;     /* bytes at #data */
+    uint64_t pos;   /* bits read; may exceed #len if the data is corrupt */
+    uint32_t state[4];
+};
+
+/** Returns at least 57 bits at \a in's position, the first one least
+ * significant, with zeros past the end of the data. */
+static inline uint64_t tans_peek(const struct tans_input *in)
+{
+    size_t at = (size_t)(in->pos >> 3);
+    uint64_t word = 0;
+
+    if (at + sizeof word <= in->len)
+        memcpy(&word, in->data + at, sizeof word);
+    else if (at < in->len)
+        memcpy(&word, in->data + at, in->len - at);
+    return word >> (in->pos & 7);
+}
+
+/** Decodes the token in state \a st, updating it and the input \a word.
+ * Uses at most RNX_TANS_LOG + 5 bits, which it adds to \a pos. */
+#define TANS_STEP(out, st) do { \
+        uint32_t ee_ = table[st]; \
+        (out) = RNX_TANS_BASE(ee_) \
+            + (uint32_t)(word & (((uint64_t)1 << RNX_TANS_RAW(ee_)) - 1)); \
+        (st) = RNX_TANS_NEXT(ee_) + (uint32_t)(word >> RNX_TANS_RAW(ee_) \
+            & (((uint64_t)1 << RNX_TANS_BITS(ee_)) - 1)); \
+        word >>= RNX_TANS_TOTAL(ee_); \
+        in->pos += RNX_TANS_TOTAL(ee_); \
+    } while (0)
+
+/** Decodes the \a count tokens of a block into \a out[], leaving
+ * RNX_TANS_ESCAPED for each escape.  Returns nonzero if there were any. */
+static int tans_decode_block(struct tans_input *in, const uint32_t *table,
+    uint32_t *out, int count, int lanes)
+{
+    uint32_t s0 = in->state[0], s1 = in->state[1];
+    uint32_t s2 = in->state[2], s3 = in->state[3], escapes = 0;
+    int ii;
+
+    /* Four tokens take at most 56 bits. */
+    if (lanes == 4)
+    {
+        for (ii = 0; ii + 4 <= count; ii += 4)
+        {
+            uint64_t word = tans_peek(in);
+            TANS_STEP(out[ii], s0);
+            TANS_STEP(out[ii + 1], s1);
+            TANS_STEP(out[ii + 2], s2);
+            TANS_STEP(out[ii + 3], s3);
+        }
+    }
+    else
+    {
+        for (ii = 0; ii + 4 <= count; ii += 4)
+        {
+            uint64_t word = tans_peek(in);
+            TANS_STEP(out[ii], s0);
+            TANS_STEP(out[ii + 1], s1);
+            TANS_STEP(out[ii + 2], s0);
+            TANS_STEP(out[ii + 3], s1);
+        }
+    }
+    in->state[0] = s0;
+    in->state[1] = s1;
+    in->state[2] = s2;
+    in->state[3] = s3;
+    if (ii < count)
+    {
+        uint64_t word = tans_peek(in);
+        for (; ii < count; ++ii)
+            TANS_STEP(out[ii], in->state[ii & (lanes - 1)]);
+    }
+    for (ii = 0; ii < count; ++ii)
+        escapes |= out[ii] == RNX_TANS_ESCAPED;
+    return (int)escapes;
+}
+
+/** Decodes the coded values of \a sv into \a column[sv->n_coded], without
+ * reversing any filter or, if there is one, delta coding. */
+static int soc3_decode_tokens(struct srnx_reader *srnx, struct soc3_values *sv,
+    int64_t *column)
+{
+    const uint32_t (*tables)[RNX_TANS_SIZE] = rnx_tans_tables();
+    const char *data = sv->data, *end = sv->data_end;
+    const uint64_t n_values = sv->n_coded;
+    int64_t rem[RNX_MAX_RICE_BLOCK];
+    uint32_t high[RNX_MAX_RICE_BLOCK];
+    struct tans_input in;
+    uint64_t kk = 0, len;
+    int ii, lanes = RNX_TANS_LANES(n_values);
+
+    if (epoc_uleb128(&data, end, &len) || len > (uint64_t)(end - data))
+        goto corrupt;
+    in.data = data + len;
+    in.len = (size_t)(end - in.data);
+    in.pos = 0;
+    for (ii = 0; ii < 4; ++ii)
+    {
+        in.state[ii] = ii < lanes ? tans_peek(&in) & (RNX_TANS_SIZE - 1) : 0;
+        in.pos += ii < lanes ? RNX_TANS_LOG : 0;
+    }
+    end = in.data;
+
+    while (kk < n_values)
+    {
+        int size, shift, table, mm;
+        size_t row;
+
+        if (end - data < 2)
+            goto corrupt;
+        size = (unsigned char)data[0] >> 5;
+        shift = data[0] & 31;
+        table = (unsigned char)data[1];
+        data += 2;
+        if (size != RNX_TANS_REST)
+            mm = rnx_rice_block_sizes[size];
+        else if (n_values - kk <= RNX_MAX_RICE_BLOCK)
+            mm = (int)(n_values - kk);
+        else
+            goto corrupt;
+        row = ((size_t)mm + 7) / 8;
+        if ((uint64_t)mm > n_values - kk || table >= RNX_TANS_TABLES
+            || (size_t)(end - data) < shift * row)
+            goto corrupt;
+        if (shift)
+        {
+            transpose(rem, data, shift, (int)row * 8);
+            data += shift * row;
+        }
+
+        if (tans_decode_block(&in, tables[table], high, mm, lanes))
+        {
+            uint64_t mask = ((uint64_t)1 << shift) - 1;
+            for (ii = 0; ii < mm; ++ii)
+            {
+                uint64_t uu = high[ii], extra;
+                if (uu == RNX_TANS_ESCAPED)
+                {
+                    if (epoc_uleb128(&data, end, &extra)
+                        || extra > (UINT64_MAX >> shift) - uu)
+                        goto corrupt;
+                    uu += extra;
+                }
+                uu = uu << shift | (shift ? (uint64_t)rem[ii] & mask : 0);
+                rem[ii] = (int64_t)(uu >> 1) ^ -(int64_t)(uu & 1);
+            }
+        }
+        else if (shift)
+        {
+            uint64_t mask = ((uint64_t)1 << shift) - 1;
+            for (ii = 0; ii < mm; ++ii)
+            {
+                uint64_t uu = (uint64_t)high[ii] << shift
+                    | ((uint64_t)rem[ii] & mask);
+                rem[ii] = (int64_t)(uu >> 1) ^ -(int64_t)(uu & 1);
+            }
+        }
+        else
+        {
+            for (ii = 0; ii < mm; ++ii)
+                rem[ii] = (int64_t)(high[ii] >> 1) ^ -(int64_t)(high[ii] & 1);
+        }
+
+        if (!sv->filtered)
+            soc_undelta_block(sv->state, sv->order, rem, mm);
+        memcpy(column + kk, rem, (size_t)mm * sizeof *rem);
+        kk += (uint64_t)mm;
+    }
+
+    /* The encoder started from zero states, and wrote nothing else. */
+    if (data != end || (in.pos + 7) / 8 != in.len
+        || (in.state[0] | in.state[1] | in.state[2] | in.state[3]))
+        goto corrupt;
+    return 0;
+
+corrupt:
+    srnx_errorf(srnx, "corrupt SOC3 tokens or blocks near value %"PRIu64, kk);
+    return SRNX_CORRUPT;
+}
+
+/* Each value that a filter yields depends on the last three, so one column's
+ * filter keeps a processor waiting.  Filters for several columns do not
+ * depend on each other, so running them in step costs little more. */
+
+/* Most columns to filter in step, and values in each step's block. */
+#define SOC3_MAX_LANES 4
+#define SOC3_LANE_BLOCK 512
+
+/** Reverses \a n_lanes filters on \a count values each. */
+static inline __attribute__((always_inline)) void soc3_unfilter_n(
+    struct rnx_filter *const *filter, int64_t *const *vals, int count,
+    const int n_lanes)
+{
+    struct rnx_filter copy[SOC3_MAX_LANES];
+    int64_t *ptr[SOC3_MAX_LANES];
+    int ii, jj;
+
+    for (jj = 0; jj < n_lanes; ++jj)
+    {
+        copy[jj] = *filter[jj];
+        ptr[jj] = vals[jj];
+    }
+    for (ii = 0; ii < count; ++ii)
+    {
+        for (jj = 0; jj < n_lanes; ++jj)
+        {
+            int64_t val = (int64_t)((uint64_t)ptr[jj][ii]
+                + (uint64_t)rnx_filter_predict(&copy[jj]));
+            ptr[jj][ii] = val;
+            rnx_filter_update(&copy[jj], val);
+        }
+    }
+    for (jj = 0; jj < n_lanes; ++jj)
+        *filter[jj] = copy[jj];
+}
+
+/** Reverses the filters and delta coding of the \a count columns \a sv[],
+ * whose coded values are at \a coded[].  When one column ends, the next
+ * takes its place, so they need not be equally long. */
+static void soc3_unfilter_columns(struct soc3_values **sv, int64_t **coded,
+    int count)
+{
+    struct soc3_values *lane[SOC3_MAX_LANES];
+    struct rnx_filter *filter[SOC3_MAX_LANES];
+    int64_t *vals[SOC3_MAX_LANES];
+    uint64_t left[SOC3_MAX_LANES];
+    int n_lanes = 0, next = 0, ii, len;
+
+    for (;;)
+    {
+        for (; n_lanes < SOC3_MAX_LANES && next < count; ++next)
+        {
+            if (sv[next]->n_coded == 0)
+                continue;
+            lane[n_lanes] = sv[next];
+            filter[n_lanes] = &sv[next]->filter;
+            left[n_lanes] = sv[next]->n_coded;
+            vals[n_lanes++] = coded[next];
+        }
+        if (n_lanes == 0)
+            return;
+
+        len = SOC3_LANE_BLOCK;
+        for (ii = 0; ii < n_lanes; ++ii)
+            if (left[ii] < (uint64_t)len)
+                len = (int)left[ii];
+        switch (n_lanes)
+        {
+        case 1: soc3_unfilter_n(filter, vals, len, 1); break;
+        case 2: soc3_unfilter_n(filter, vals, len, 2); break;
+        case 3: soc3_unfilter_n(filter, vals, len, 3); break;
+        case 4: soc3_unfilter_n(filter, vals, len, 4); break;
+        }
+
+        for (ii = 0; ii < n_lanes; )
+        {
+            soc_undelta_block(lane[ii]->state, lane[ii]->order, vals[ii], len);
+            vals[ii] += len;
+            left[ii] -= (uint64_t)len;
+            if (left[ii])
+            {
+                ii++;
+                continue;
+            }
+            n_lanes--;
+            lane[ii] = lane[n_lanes];
+            filter[ii] = filter[n_lanes];
+            vals[ii] = vals[n_lanes];
+            left[ii] = left[n_lanes];
+            /* The last lane, now here, still needs this step's deltas. */
+        }
+    }
+}
+
+/** Decodes the coded values of \a sv to the last places in
+ * \a column[sv->n_values], without any predictions or scale. */
+static int soc3_decode_coded(struct srnx_reader *srnx, struct soc3_values *sv,
+    int64_t *column)
+{
+    int64_t *coded = column + (sv->n_values - sv->n_coded);
+    int res = soc3_decode_tokens(srnx, sv, coded);
+
+    if (!res && sv->filtered)
+        soc3_unfilter_columns(&sv, &coded, 1);
+    return res;
+}
+
+/** Moves the coded values from the end of \a column, where
+ * soc3_decode_coded() put them, to their places, applying predictions and
+ * the scale, and fills in the gaps and unpredicted values.
+ *
+ * \param[in] pr Predictor.
+ * \param[in] ref Reference value for each value in \a column, if \a pr
+ *   needs them.
+ * \param[in] tt Time of each value in \a column, for rate predictors.
+ */
+static int soc3_place(
     struct srnx_reader *srnx,
-    struct srnx_satellite_name name,
-    int obs_idx,
-    int depth,
-    int64_t chunk_offset,
-    const char *rptr,
-    const char *payload_end,
-    uint64_t n_values,
-    uint64_t lli_offset,
-    struct srnx_obs_reader **p_rdr
+    const struct soc3_values *sv,
+    int64_t *column,
+    struct soc_pred *pr,
+    const int64_t *ref,
+    const int64_t *tt
 )
 {
-    const struct srnx_column *ref_col = NULL;
-    struct srnx_obs_code *codes;
-    struct soc2_pred pr;
-    const char *data_end;
-    uint64_t mode, u64, ssi_offset, scale_order, scale;
-    int64_t state[8], *t7 = NULL;
-    int sys_idx, n_codes, ssi_ref, order, ii, res;
+    const uint64_t n_values = sv->n_values;
+    const int64_t num = sv->scale.num, den = sv->scale.den;
+    const char *gaps = sv->gaps, *unpred = sv->unpred;
+    uint64_t kk = 0, stop, n_gaps = sv->n_gaps, n_unpred = sv->n_unpred;
+    /* Moving values from first to last never overwrites one that has not
+     * moved yet. */
+    const int64_t *coded = column + (n_values - sv->n_coded);
+    int64_t last = 0, qq;
+    int len, ii;
 
-    sys_idx = srnx->sys_idx[name.name[0] & 31];
+    for (;;)
+    {
+        stop = n_gaps ? kk + uleb128(&gaps) : n_values;
+        while (kk < stop)
+        {
+            int64_t *out = column + kk;
+            const uint64_t left = (uint64_t)(column + n_values - coded);
+
+            /* Find some values with predictions. */
+            len = stop - kk < 256 ? (int)(stop - kk) : 256;
+            if (pr->kind == SRNX_PRED_RATE)
+            {
+                for (ii = 0; ii < len && (uint64_t)ii < left
+                    && soc_predict(pr, ref, tt, n_values, kk + ii, &qq); ++ii)
+                    out[ii] = (int64_t)((uint64_t)coded[ii] + (uint64_t)qq);
+                len = ii;
+            }
+            else
+            {
+                if (pr->kind == SRNX_PRED_VALUE && n_unpred)
+                {
+                    for (ii = 0; ii < len && ref[kk + ii] != INT64_MIN; )
+                        ii++;
+                    len = ii;
+                }
+                if ((uint64_t)len > left)
+                    goto corrupt;
+                if (out != coded)
+                    memmove(out, coded, (size_t)len * sizeof *out);
+                if (pr->kind == SRNX_PRED_VALUE
+                    && rnx_predict_values(&pr->calc, out, ref + kk, len) < len)
+                    goto corrupt;
+            }
+            coded += len;
+
+            if (len == 0)
+            {
+                /* There is no prediction here. */
+                if (n_unpred == 0 || (pr->kind == SRNX_PRED_RATE
+                    && soc_predict(pr, ref, tt, n_values, kk, &qq)))
+                    goto corrupt;
+                n_unpred--;
+                last = (int64_t)((uint64_t)last + (uint64_t)sleb128(&unpred));
+                out[0] = last;
+                len = 1;
+            }
+
+            if (den != 1)
+                for (ii = 0; ii < len; ++ii)
+                    out[ii] = rnx_rational_value(&sv->scale, out[ii]);
+            else if (num != 1)
+                for (ii = 0; ii < len; ++ii)
+                    out[ii] = (int64_t)((uint64_t)out[ii] * (uint64_t)num);
+            kk += (uint64_t)len;
+        }
+        if (!n_gaps)
+            break;
+        for (stop = kk + uleb128(&gaps) + 1; kk < stop; ++kk)
+            column[kk] = INT64_MIN;
+        n_gaps--;
+    }
+    if (n_unpred == 0)
+        return 0;
+
+corrupt:
+    srnx_errorf(srnx, "corrupt SOC3 values near satellite epoch %"PRIu64, kk);
+    return SRNX_CORRUPT;
+}
+
+/** Decodes the RCLK chunk into \a srnx->clocks, if that is not done. */
+static int srnx_load_clocks(struct srnx_reader *srnx)
+{
+    const char *rptr, *end;
+    uint64_t len, u64, n_columns;
+    struct soc_pred none = { 0 };
+    int64_t *clocks;
+    size_t n_epochs, n_absent, kk;
+    int res, ii;
+
+    if (srnx->clocks)
+        return 0;
+    res = srnx_load_ticks(srnx);
+    if (res)
+        return res;
+    n_epochs = srnx->epoch_ticks_len;
+
+    res = srnx_find_chunk(srnx, "RCLK", (uint64_t)srnx->next_offset, &rptr,
+        &len, NULL, NULL);
+    if (res == SRNX_NO_CHUNK)
+        srnx_errorf(srnx, "missing RCLK chunk");
+    if (res)
+        return res;
+    end = rptr + len;
+    if (epoc_uleb128(&rptr, end, &n_columns) || n_columns >= SRNX_MAX_CLOCKS)
+    {
+        srnx_errorf(srnx, "corrupt RCLK chunk");
+        return SRNX_CORRUPT;
+    }
+    n_columns++;
+    clocks = malloc((n_epochs ? n_epochs : 1) * n_columns * sizeof *clocks);
+    if (!clocks)
+    {
+        srnx_errorf(srnx, "allocation failed for receiver clock");
+        return ENOMEM;
+    }
+
+    for (ii = 0; ii < (int)n_columns; ++ii)
+    {
+        int64_t *column = clocks + (size_t)ii * n_epochs;
+        struct soc3_values sv = { 0 };
+
+        sv.n_values = n_epochs;
+        if (epoc_uleb128(&rptr, end, &u64) || u64 > (uint64_t)(end - rptr)
+            || soc3_read_fields(&sv, rptr, rptr + u64, 0))
+            break;
+        res = soc3_decode_coded(srnx, &sv, column);
+        if (!res)
+            res = soc3_place(srnx, &sv, column, &none, NULL, NULL);
+        /* Only gaps may have INT64_MIN.  The format reserves it, so that it
+         * can mark absent values. */
+        for (n_absent = kk = 0; !res && kk < n_epochs; ++kk)
+            n_absent += column[kk] == INT64_MIN;
+        if (!res && n_absent != sv.n_values - sv.n_coded)
+        {
+            srnx_errorf(srnx, "reserved value -2^63 in RCLK column %d", ii);
+            res = SRNX_CORRUPT;
+        }
+        if (res)
+        {
+            free(clocks);
+            return res;
+        }
+        rptr += u64;
+    }
+    if (ii < (int)n_columns || rptr != end)
+    {
+        free(clocks);
+        srnx_errorf(srnx, "corrupt RCLK chunk");
+        return SRNX_CORRUPT;
+    }
+    srnx->clocks = clocks;
+    srnx->n_clocks = (int)n_columns;
+    return 0;
+}
+
+/** Reads the fields of a SOC2 or SOC3 chunk into \a ff.
+ *
+ * On entry, \a ff is zero except for its name, obs_idx, soc3, chunk_offset,
+ * lli_offset and n_values.  \a rptr points just past the signal's LLIs, and
+ * \a payload_end at the end of the chunk's payload.
+ */
+static int soc_parse(
+    struct srnx_reader *srnx,
+    struct soc_fields *ff,
+    const char *rptr,
+    const char *payload_end
+)
+{
+    struct soc_pred *pr = &ff->pr;
+    struct srnx_obs_code *codes;
+    uint64_t mode, u64, ssi_ref;
+    int sys_idx, n_codes, ii, kind;
+
+    sys_idx = srnx->sys_idx[ff->name.name[0] & 31];
     codes = srnx->sys_info[sys_idx].code;
     n_codes = srnx->sys_info[sys_idx].codes_len;
-    memset(&pr, 0, sizeof pr);
 
     /* Mode value: SSI reference and predictor kind. */
     if (epoc_uleb128(&rptr, payload_end, &mode))
         goto corrupt;
-    pr.kind = (int)(mode & 3);
-    if (pr.kind == 3)
+    kind = (int)(mode & (ff->soc3 ? 7 : 3));
+    ssi_ref = mode >> (ff->soc3 ? 3 : 2);
+    if (kind > (ff->soc3 ? SRNX_PRED_RATE_CLOCK : SRNX_PRED_RATE))
     {
-        srnx_errorf(srnx, "unsupported SOC2 predictor kind 3 at %"PRId64,
-            chunk_offset);
+        srnx_errorf(srnx, "unsupported predictor kind %d at %"PRId64, kind,
+            ff->chunk_offset);
         return SRNX_CORRUPT;
     }
-    if ((mode >> 2) > (uint64_t)n_codes)
+    if (ssi_ref > (uint64_t)n_codes)
         goto corrupt;
-    ssi_ref = (int)(mode >> 2);
-    if (ssi_ref && codes[ssi_ref - 1].name[0] != 'S')
+    ff->ssi_ref = (int)ssi_ref;
+    if (ff->ssi_ref && codes[ff->ssi_ref - 1].name[0] != 'S')
     {
-        srnx_errorf(srnx, "SOC2 SSI reference is not a signal strength at %"PRId64,
-            chunk_offset);
+        srnx_errorf(srnx, "SSI reference is not a signal strength at %"PRId64,
+            ff->chunk_offset);
         return SRNX_CORRUPT;
     }
+    /* Old versions of rnx2srnx wrote SOC2 chunks like this. */
+    if (ff->soc3 && ff->ssi_ref == ff->obs_idx + 1)
+    {
+        srnx_errorf(srnx, "SOC3 chunk is its own SSI reference at %"PRId64,
+            ff->chunk_offset);
+        return SRNX_CORRUPT;
+    }
+    /* Apart from the clock, kinds 3 and 4 are like kinds 0 and 2. */
+    pr->kind = kind == SRNX_PRED_CLOCK ? SRNX_PRED_NONE
+        : kind == SRNX_PRED_RATE_CLOCK ? SRNX_PRED_RATE : kind;
 
     /* SSIs (decoded later by srnx_read_obs_ssi_lli()). */
-    ssi_offset = rptr - srnx->data;
+    ff->ssi_offset = rptr - srnx->data;
     if (epoc_uleb128(&rptr, payload_end, &u64)
         || u64 > (uint64_t)(payload_end - rptr))
         goto corrupt;
     rptr += u64;
 
     /* Predictor fields. */
-    if (pr.kind != SRNX_PRED_NONE)
+    if (pr->kind != SRNX_PRED_NONE)
     {
         if (epoc_uleb128(&rptr, payload_end, &u64)
-            || epoc_sleb128(&rptr, payload_end, &pr.num)
-            || epoc_uleb128(&rptr, payload_end, &pr.den))
+            || epoc_sleb128(&rptr, payload_end, &pr->num)
+            || epoc_uleb128(&rptr, payload_end, &pr->den))
             goto corrupt;
-        if (pr.kind == SRNX_PRED_RATE)
+        if (pr->kind == SRNX_PRED_RATE)
         {
             uint64_t stencil;
             if (epoc_uleb128(&rptr, payload_end, &stencil) || stencil > 2
-                || epoc_uleb128(&rptr, payload_end, &pr.max_span))
+                || epoc_uleb128(&rptr, payload_end, &pr->max_span))
                 goto corrupt;
-            pr.stencil = (int)stencil;
+            pr->stencil = (int)stencil;
         }
-        if (u64 >= (uint64_t)n_codes || (int)u64 == obs_idx || pr.den == 0)
+        if (u64 >= (uint64_t)n_codes
+            || (int)u64 == ff->obs_idx || pr->den == 0)
             goto corrupt;
-        pr.ref = (int)u64;
-        if (depth >= 2)
-        {
-            srnx_errorf(srnx, "SOC2 prediction chain too long at %"PRId64, chunk_offset);
-            return SRNX_CORRUPT;
-        }
+        pr->ref = (int)u64;
+    }
+    if (kind >= SRNX_PRED_CLOCK)
+    {
+        if (epoc_uleb128(&rptr, payload_end, &ff->clock_idx)
+            || epoc_sleb128(&rptr, payload_end, &ff->clock_num)
+            || epoc_uleb128(&rptr, payload_end, &ff->clock_den)
+            || ff->clock_den == 0)
+            goto corrupt;
     }
 
-    /* Packed observation data header. */
+    if (ff->soc3)
+    {
+        const struct rnx_rational *rs = &ff->packed.scale;
+
+        ff->packed.n_values = ff->n_values;
+        if (soc3_read_fields(&ff->packed, rptr, payload_end, kind != 0))
+            goto corrupt;
+        ff->data_end = payload_end;
+        /* Predictions are divided by the scale in the same rounding. */
+        ff->scale = 1;
+        if (__builtin_mul_overflow(pr->num, rs->den, &pr->num)
+            || __builtin_mul_overflow(pr->den, rs->num, &pr->den)
+            || __builtin_mul_overflow(ff->clock_num, rs->den, &ff->clock_num)
+            || __builtin_mul_overflow(ff->clock_den, rs->num, &ff->clock_den))
+            goto corrupt;
+        return 0;
+    }
+
+    /* SOC2 packed observation data header. */
     if (epoc_uleb128(&rptr, payload_end, &u64)
         || u64 > (uint64_t)(payload_end - rptr))
         goto corrupt;
-    data_end = rptr + u64;
-    scale_order = uleb128(&rptr);
-    if (scale_order > 15 || rptr > data_end)
+    ff->data_end = rptr + u64;
+    u64 = uleb128(&rptr);
+    if (u64 > 15 || rptr > ff->data_end)
         goto corrupt;
-    scale = 1;
-    if (scale_order & 8)
+    ff->order = (int)(u64 & 7);
+    ff->scale = u64 & 8 ? uleb128(&rptr) : 1;
+    if (ff->scale == 0 || ff->scale > 1000000000 || rptr > ff->data_end)
+        goto corrupt;
+    for (ii = 0; ii < ff->order; ++ii)
+        ff->state[ii] = sleb128(&rptr);
+    if (rptr > ff->data_end)
+        goto corrupt;
+    ff->data = rptr;
+    return 0;
+
+corrupt:
+    srnx_errorf(srnx, "corrupt %s chunk at %"PRId64, ff->soc3 ? "SOC3" : "SOC2",
+        ff->chunk_offset);
+    return SRNX_CORRUPT;
+}
+
+/** Completely decodes the signal that \a ff describes. */
+static int soc_finish(
+    struct srnx_reader *srnx,
+    struct soc_fields *ff,
+    int depth,
+    struct srnx_obs_reader **p_rdr
+)
+{
+    const struct srnx_column *ref_col = NULL;
+    const struct srnx_satellite_name name = ff->name;
+    const uint64_t n_values = ff->n_values;
+    struct soc_pred *pr = &ff->pr;
+    const int64_t *ref;
+    int64_t *t7 = NULL, *clock = NULL, *column;
+    int res;
+
+    if (pr->kind != SRNX_PRED_NONE && depth >= 2)
     {
-        scale = uleb128(&rptr);
-        if (scale == 0 || scale > 1000000000 || rptr > data_end)
-            goto corrupt;
+        srnx_errorf(srnx, "prediction chain too long at %"PRId64,
+            ff->chunk_offset);
+        return SRNX_CORRUPT;
     }
-    order = (int)(scale_order & 7);
-    for (ii = 0; ii < order; ++ii)
-        state[ii] = sleb128(&rptr);
-    if (rptr > data_end)
-        goto corrupt;
 
     res = obs_reader_reset(srnx, p_rdr);
     if (res)
@@ -2638,62 +3364,106 @@ static int soc2_open(
     (*p_rdr)->parent = srnx;
     (*p_rdr)->name = name;
     (*p_rdr)->n_values = n_values;
-    (*p_rdr)->scale = (unsigned int)scale;
-    (*p_rdr)->lli_offset = lli_offset;
-    (*p_rdr)->ssi_offset = ssi_offset;
-    (*p_rdr)->ssi_ref = ssi_ref;
-    (*p_rdr)->soc2_kind = pr.kind;
-    (*p_rdr)->data_offset = data_end - srnx->data;
-    (*p_rdr)->data_end = data_end - srnx->data;
-    (*p_rdr)->column = malloc(n_values * sizeof *(*p_rdr)->column);
-    if (!(*p_rdr)->column)
+    (*p_rdr)->scale = (unsigned int)ff->scale;
+    (*p_rdr)->lli_offset = ff->lli_offset;
+    (*p_rdr)->ssi_offset = ff->ssi_offset;
+    (*p_rdr)->ssi_ref = ff->ssi_ref;
+    (*p_rdr)->pred_kind = pr->kind;
+    (*p_rdr)->data_offset = ff->data_end - srnx->data;
+    (*p_rdr)->data_end = ff->data_end - srnx->data;
+    (*p_rdr)->column = column = ff->column ? ff->column
+        : malloc(n_values * sizeof *column);
+    if (!column)
     {
-        srnx_errorf(srnx, "allocation failed for SOC2 column of length %"PRIu64, n_values);
+        srnx_errorf(srnx, "allocation failed for column of length %"PRIu64, n_values);
         return ENOMEM;
     }
 
     /* A column already decoded as a reference need not be decoded again. */
     {
-        const struct srnx_column *col = column_lookup(srnx, name, obs_idx);
+        const struct srnx_column *col = column_lookup(srnx, name, ff->obs_idx);
         if (col && col->n_values == n_values)
         {
-            memcpy((*p_rdr)->column, col->values, n_values * sizeof *col->values);
+            memcpy(column, col->values, n_values * sizeof *col->values);
             return 0;
         }
     }
 
     /* Reference values and, for rate predictors, satellite epoch times. */
-    if (pr.kind != SRNX_PRED_NONE)
+    if (pr->kind != SRNX_PRED_NONE)
     {
-        res = srnx_column_values(srnx, name, pr.ref, depth + 1, &ref_col);
+        res = srnx_column_values(srnx, name, pr->ref, depth + 1, &ref_col);
         if (res)
             return res;
         if (ref_col->n_values != n_values)
-            goto corrupt;
-        if (pr.kind == SRNX_PRED_RATE)
+        {
+            srnx_errorf(srnx, "wrong number of values in the reference for"
+                " the chunk at %"PRId64, ff->chunk_offset);
+            return SRNX_CORRUPT;
+        }
+        if (pr->kind == SRNX_PRED_RATE)
         {
             res = srnx_satellite_times(srnx, name, n_values, &t7);
             if (res)
                 return res;
         }
-        rnx_predictor_init(&pr.calc, pr.num, pr.den,
+        rnx_predictor_init(&pr->calc, pr->num, pr->den,
             srnx->epo2 ? RNX_TICKS_PER_SEC_E12 : RNX_TICKS_PER_SEC_E7,
-            (int64_t)scale);
+            (int64_t)ff->scale);
+    }
+    if (ff->clock_den)
+    {
+        res = srnx_load_clocks(srnx);
+        if (!res && ff->clock_idx >= (uint64_t)srnx->n_clocks)
+        {
+            srnx_errorf(srnx, "chunk at %"PRId64" uses a clock column"
+                " that RCLK lacks", ff->chunk_offset);
+            res = SRNX_CORRUPT;
+        }
+        if (!res)
+            res = srnx_satellite_epochs(srnx, name, n_values, srnx->clocks
+                + ff->clock_idx * srnx->epoch_ticks_len, &clock);
+        if (res)
+        {
+            free(t7);
+            return res;
+        }
+        if (pr->kind == SRNX_PRED_NONE)
+        {
+            /* The clock is the reference. */
+            pr->kind = SRNX_PRED_VALUE;
+            rnx_predictor_init(&pr->calc, ff->clock_num, ff->clock_den, 0, 1);
+        }
+        else
+        {
+            pr->clock = clock;
+            rnx_predictor_init(&pr->clock_calc, ff->clock_num, ff->clock_den, 0, 1);
+        }
     }
 
-    res = soc2_decode_blocks(srnx, (*p_rdr)->column, n_values, rptr, data_end,
-        order, state, (int64_t)scale, &pr, ref_col ? ref_col->values : NULL, t7);
+    ref = ref_col ? ref_col->values : clock;
+    if (ff->soc3)
+    {
+        res = ff->column ? 0 : soc3_decode_coded(srnx, &ff->packed, column);
+        if (!res)
+            res = soc3_place(srnx, &ff->packed, column, pr, ref, t7);
+    }
+    else
+    {
+        res = soc2_decode_blocks(srnx, column, n_values, ff->data, ff->data_end,
+            ff->order, ff->state, (int64_t)ff->scale, pr, ref, t7);
+    }
     free(t7);
+    free(clock);
     return res;
-
-corrupt:
-    srnx_errorf(srnx, "corrupt SOC2 chunk at %"PRId64, chunk_offset);
-    return SRNX_CORRUPT;
 }
 
 /** Opens a reader for observation index \a obs_idx of satellite \a name.
  *
- * \a depth is how many SOC2 prediction steps lead to this column: 0 for a
+ * If \a parse is not NULL, this only fills that in, and fails if the column
+ * is not in a SOC2 or SOC3 chunk or is already prepared.
+ *
+ * \a depth is how many prediction steps lead to this column: 0 for a
  * column the caller asked for, 1 for its reference, 2 for the reference's
  * reference, which must not itself use a predictor.
  */
@@ -2702,6 +3472,7 @@ static int srnx_open_obs_internal(
     struct srnx_satellite_name name,
     int obs_idx,
     int depth,
+    struct soc_fields *parse,
     struct srnx_obs_reader **p_rdr
 )
 {
@@ -2710,6 +3481,24 @@ static int srnx_open_obs_internal(
     int64_t socd_offset;
     struct srnx_obs_code code;
     int sys_idx, err;
+    struct soc_fields **p_ready;
+
+    /* Has srnx_prepare_columns() started on it? */
+    for (p_ready = &srnx->prepared; *p_ready; p_ready = &(*p_ready)->next)
+    {
+        struct soc_fields *ff = *p_ready;
+        if (ff->obs_idx != obs_idx || memcmp(ff->name.name, name.name, 3))
+            continue;
+        if (parse)
+            return SRNX_UNKNOWN_CODE;
+        *p_ready = ff->next;
+        err = soc_finish(srnx, ff, depth, p_rdr);
+        /* The reader has any ff->column now, unless there was none. */
+        if (!*p_rdr || (*p_rdr)->column != ff->column)
+            free(ff->column);
+        free(ff);
+        return err;
+    }
 
     /* Is the satellite system known for this file? */
     sys_idx = srnx->sys_idx[name.name[0] & 31];
@@ -2761,12 +3550,24 @@ static int srnx_open_obs_internal(
     }
     rptr += u64;
 
-    /* SOC2 chunks are decoded completely here. */
-    if (!memcmp(srnx->data + socd_offset, "SOC2", 4))
+    /* SOC2 and SOC3 chunks are decoded completely here. */
+    if (memcmp(srnx->data + socd_offset, "SOCD", 4))
     {
-        return soc2_open(srnx, name, obs_idx, depth, socd_offset, rptr,
-            payload_end, n_values, lli_offset, p_rdr);
+        struct soc_fields fields = { 0 };
+        fields.name = name;
+        fields.obs_idx = obs_idx;
+        fields.soc3 = srnx->data[socd_offset + 3] == '3';
+        fields.chunk_offset = socd_offset;
+        fields.lli_offset = lli_offset;
+        fields.n_values = n_values;
+        err = soc_parse(srnx, &fields, rptr, payload_end);
+        if (err || !parse)
+            return err ? err : soc_finish(srnx, &fields, depth, p_rdr);
+        *parse = fields;
+        return 0;
     }
+    if (parse)
+        return SRNX_UNKNOWN_CODE; /* there is nothing to prepare */
 
     /* Then skip SSI indicators. */
     if (epoc_uleb128(&rptr, payload_end, &u64)
@@ -2842,7 +3643,7 @@ int srnx_open_obs_by_index(
     struct srnx_obs_reader **p_rdr
 )
 {
-    return srnx_open_obs_internal(srnx, name, obs_idx, 0, p_rdr);
+    return srnx_open_obs_internal(srnx, name, obs_idx, 0, NULL, p_rdr);
 }
 
 /* Doc comment in srnx.h. */
@@ -2897,7 +3698,7 @@ static int decompress_indicators(
     return 0;
 }
 
-/** Decompresses SOC2 SSIs coded against an SSI reference: a twelve-symbol
+/** Decompresses SSIs coded against an SSI reference: a twelve-symbol
  * RLE whose symbol 11 means the SSI predicted from the reference.
  */
 static int decompress_predicted_ssis(
@@ -3299,7 +4100,7 @@ int srnx_read_obs_value(
 {
     int res;
 
-    /* SOC2 readers hold every value already. */
+    /* SOC2 and SOC3 readers hold every value already. */
     if (p_socd->column)
     {
         if (p_socd->column_idx >= p_socd->n_values)
@@ -3394,6 +4195,105 @@ static int srnx_obs_name_to_idx(
     return ii;
 }
 
+/* ---- Decoding several columns together ---- */
+
+/** Frees everything left from srnx_prepare_columns(). */
+static void srnx_drop_prepared(struct srnx_reader *srnx)
+{
+    while (srnx->prepared)
+    {
+        struct soc_fields *ff = srnx->prepared;
+        srnx->prepared = ff->next;
+        free(ff->column);
+        free(ff);
+    }
+}
+
+/* Most columns to prepare at once. */
+#define SRNX_MAX_PREPARED 32
+
+/** Starts to decode the \a count columns \a idx[] of satellite \a name, and
+ * those that they refer to, for srnx_open_obs_internal() to finish.
+ *
+ * This is only for speed: a column that is not prepared, such as one with an
+ * error, is decoded when it is opened.  The columns that others refer to are
+ * decoded completely and cached.
+ */
+static void srnx_prepare_columns(struct srnx_reader *srnx,
+    struct srnx_satellite_name name, int count, const int *idx)
+{
+    struct soc3_values *ready[SRNX_MAX_PREPARED];
+    int64_t *coded[SRNX_MAX_PREPARED];
+    int want[SRNX_MAX_PREPARED], is_ref[SRNX_MAX_PREPARED] = { 0 };
+    int n_want = 0, n_ready = 0, ii, jj, kk;
+
+    srnx_drop_prepared(srnx);
+    for (ii = 0; ii < count && n_want < SRNX_MAX_PREPARED; ++ii)
+        want[n_want++] = idx[ii];
+
+    /* This list grows as columns turn out to refer to others. */
+    for (ii = 0; ii < n_want; ++ii)
+    {
+        struct soc_fields *ff;
+        int refs[2];
+
+        if (column_lookup(srnx, name, want[ii]))
+            continue;
+        ff = calloc(1, sizeof *ff);
+        if (!ff)
+            break;
+        if (srnx_open_obs_internal(srnx, name, want[ii], 0, ff, NULL))
+        {
+            free(ff);
+            continue;
+        }
+        ff->next = srnx->prepared;
+        srnx->prepared = ff;
+
+        refs[0] = ff->pr.kind != SRNX_PRED_NONE ? ff->pr.ref : -1;
+        refs[1] = ff->ssi_ref - 1;
+        for (jj = 0; jj < 2; ++jj)
+        {
+            if (refs[jj] < 0)
+                continue;
+            for (kk = 0; kk < n_want && want[kk] != refs[jj]; )
+                kk++;
+            if (kk == SRNX_MAX_PREPARED)
+                continue;
+            if (kk == n_want)
+                want[n_want++] = refs[jj];
+            is_ref[kk] |= 1 << jj;
+        }
+
+        if (ff->soc3 && ff->packed.filtered)
+        {
+            ff->column = malloc(ff->n_values * sizeof *ff->column);
+            if (!ff->column)
+                continue;
+            coded[n_ready] = ff->column + (ff->n_values - ff->packed.n_coded);
+            if (soc3_decode_tokens(srnx, &ff->packed, coded[n_ready]))
+            {
+                free(ff->column);
+                ff->column = NULL;
+                continue;
+            }
+            ready[n_ready++] = &ff->packed;
+        }
+    }
+
+    soc3_unfilter_columns(ready, coded, n_ready);
+
+    for (ii = 0; ii < n_want; ++ii)
+    {
+        const struct srnx_column *col;
+        /* A predictor's reference has a limited depth, but an SSI
+         * reference does not. */
+        if (is_ref[ii])
+            srnx_column_values(srnx, name, want[ii], is_ref[ii] & 1, &col);
+    }
+    srnx->errmsg[0] = '\0'; /* opening a column will report its errors */
+}
+
 /* Doc comment in srnx.h. */
 int srnx_get_obs_by_name(
     struct srnx_reader *srnx,
@@ -3464,6 +4364,8 @@ int srnx_get_obs_by_index(
     int ii, jj, res;
 
     p_socd = NULL;
+    if (idx_len > 1)
+        srnx_prepare_columns(srnx, name, idx_len, idx);
     for (ii = 0; ii < idx_len; ++ii)
     {
         /* Open the ii'th observation. */
@@ -3686,6 +4588,9 @@ static int srnx_load_by_epoch(const char *filename, struct rinex_data *out)
     return err ? SRNX_CORRUPT : 0;
 }
 
+/* How many of a satellite's columns load_columns() prepares at once. */
+#define LOAD_BATCH 8
+
 /** Implements srnx_load(), or srnx_load_as_stored() if \a as_stored. */
 static int load_columns(const char *filename, struct rinex_data *out,
     int as_stored)
@@ -3902,8 +4807,13 @@ static int load_columns(const char *filename, struct rinex_data *out,
             }
 
             for (jj = 0; jj < n_obs; ++jj)
-            {
                 idx[jj] = jj;
+            for (jj = 0; jj < n_obs; ++jj)
+            {
+                if (jj % LOAD_BATCH == 0)
+                    srnx_prepare_columns(srnx, name,
+                        n_obs - jj < LOAD_BATCH ? n_obs - jj : LOAD_BATCH,
+                        &idx[jj]);
                 res = srnx_get_obs_by_index(srnx, name, 1, &idx[jj], &slots[jj]);
                 if (res && res != SRNX_UNKNOWN_CODE)
                 {

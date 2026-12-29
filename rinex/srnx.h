@@ -23,10 +23,10 @@
 /** srnx_reader represents a SRNX stream reader. */
 struct srnx_reader;
 
-/** srnx_obs_reader is used to read a particular `SOCD` or `SOC2` chunk.
- * One such chunk contains the observation data for a single (satellite,
+/** srnx_obs_reader is used to read a particular `SOCD`, `SOC2`
+ * or `SOC3` chunk.  One such chunk contains the observation data for a single (satellite,
  * observation code) pair.  A SOCD chunk is decoded incrementally; a SOC2
- * chunk is decoded completely when it is opened, using (and caching in
+ * or SOC3 chunk is decoded completely when it is opened, using (and caching in
  * the srnx_reader) any reference column it is predicted from.
  */
 struct srnx_obs_reader;
@@ -188,6 +188,9 @@ int srnx_get_satellites(
 
 /** Loads available observation values for a given satellite, selected
  * by observation code name(s).
+ *
+ * Loading several codes with one call is faster than one at a time, because
+ * they are decoded together.
  *
  * \param[in] srnx SRNX reader object.
  * \param[in] name Name of the satellite to load.

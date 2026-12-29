@@ -3,9 +3,12 @@
  * SPDX-License-Identifier: MIT-Modern-Variant
  *
  * Builds small files by hand, as Succinct_RINEX.md describes them, to check
- * how the library and tools read: values near the limits of 64 bits, files
- * without an epoch chunk, SDIR offsets that lead nowhere, and events and
- * satellites at epochs that the file does not have.
+ * how the library and tools read: the leap second example for the rate
+ * predictor, indicators of absent observations, the reserved value -2^63,
+ * values near the limits of 64 bits, a chunk that is its own SSI reference,
+ * files with both new and old observation chunks, files without an epoch
+ * chunk, SDIR offsets that lead nowhere, and events and satellites at epochs
+ * that the file does not have.
  */
 
 #include "rinex/digest.h"
@@ -123,6 +126,144 @@ static void put_satellite(struct bytes *out, int count, size_t phase,
     put_chunk(out, "SATE", &payload);
 }
 
+/** Appends one block and the tokens for the \a count values \a vals[].  Each
+ * must be small, or all must be large in magnitude. */
+static void put_coded(struct bytes *out, const int64_t *vals, int count)
+{
+    const uint32_t (*tables)[RNX_TANS_SIZE] = rnx_tans_tables();
+    struct bytes block = { .used = 0 };
+    unsigned char stream[256] = { 0 };
+    uint64_t zigzag[16];
+    int64_t move[16] = { 0 };
+    int width[16] = { 0 }, state[2], shift = 0, table, ii, jj, st, pos = 0;
+
+    if (count > 16)
+        BAIL_OUT("too many values");
+    for (ii = 0; ii < count; ++ii)
+    {
+        zigzag[ii] = (uint64_t)vals[ii] << 1 ^ (uint64_t)(vals[ii] >> 63);
+        if (zigzag[ii] > RNX_TANS_DIRECT)
+            shift = 31;
+    }
+
+    /* Work backwards from states of zero, with a table that allows it. */
+    for (table = 0; table < RNX_TANS_TABLES; ++table)
+    {
+        state[0] = state[1] = 0;
+        for (ii = count - 1; ii >= 0; --ii)
+        {
+            uint64_t base = zigzag[ii] >> shift;
+            if (base > RNX_TANS_ESCAPED)
+                base = RNX_TANS_ESCAPED;
+            for (st = 0; st < RNX_TANS_SIZE; ++st)
+            {
+                uint32_t entry = tables[table][st];
+                int next = (int)RNX_TANS_NEXT(entry);
+                if (RNX_TANS_BASE(entry) == base && !RNX_TANS_RAW(entry)
+                    && state[ii & 1] >= next
+                    && state[ii & 1] - next < 1 << RNX_TANS_BITS(entry))
+                    break;
+            }
+            if (st == RNX_TANS_SIZE)
+                break;
+            move[ii] = state[ii & 1] - (int)RNX_TANS_NEXT(tables[table][st]);
+            width[ii] = (int)RNX_TANS_BITS(tables[table][st]);
+            state[ii & 1] = st;
+        }
+        if (ii < 0)
+            break;
+    }
+    if (table == RNX_TANS_TABLES)
+        BAIL_OUT("no table for these values");
+
+    if (count)
+    {
+        put_byte(&block, RNX_TANS_REST << 5 | shift);
+        put_byte(&block, table);
+        for (jj = shift - 1; jj >= 0; --jj)
+        {
+            unsigned char row[2] = { 0 };
+            for (ii = 0; ii < count; ++ii)
+                row[ii / 8] |= (unsigned char)((zigzag[ii] >> jj & 1) << (7 - ii % 8));
+            put(&block, row, (size_t)(count + 7) / 8);
+        }
+        for (ii = 0; ii < count; ++ii)
+            if (zigzag[ii] >> shift >= RNX_TANS_ESCAPED)
+                put_uleb(&block, (zigzag[ii] >> shift) - RNX_TANS_ESCAPED);
+    }
+    put_uleb(out, block.used);
+    put(out, block.data, block.used);
+
+    for (ii = -2; ii < count; ++ii)
+    {
+        int64_t bits = ii < 0 ? state[ii + 2] : move[ii];
+        int n_bits = ii < 0 ? RNX_TANS_LOG : width[ii];
+        for (jj = 0; jj < n_bits; ++jj, ++pos)
+            stream[pos / 8] |= (unsigned char)((bits >> jj & 1) << (pos % 8));
+    }
+    put(out, stream, (size_t)(pos + 7) / 8);
+}
+
+/** Appends packed values without a predictor: \a vals[], where INT64_MIN
+ * marks absent ones. */
+static void put_packed(struct bytes *out, const int64_t *vals, int count)
+{
+    struct bytes gaps = { .used = 0 };
+    int64_t coded[16];
+    int ii, start, last = 0, n_gaps = 0, n_coded = 0;
+
+    for (ii = 0; ii < count; ++ii)
+    {
+        if (vals[ii] != INT64_MIN)
+        {
+            coded[n_coded++] = vals[ii];
+            continue;
+        }
+        for (start = ii; ii + 1 < count && vals[ii + 1] == INT64_MIN; )
+            ++ii;
+        put_uleb(&gaps, (uint64_t)(start - last));
+        put_uleb(&gaps, (uint64_t)(ii - start));
+        last = ii + 1;
+        ++n_gaps;
+    }
+    put_uleb(out, 0);
+    put_uleb(out, (uint64_t)n_gaps);
+    put(out, gaps.data, gaps.used);
+    put_coded(out, coded, n_coded);
+}
+
+/** Appends the start of a SOC3 payload for G01.
+ * \param[in] ind The LLI and then the SSI of each value, or NULL. */
+static void put_soc3_start(struct bytes *out, const char *code, int count,
+    const char *ind, int mode)
+{
+    static const char symbols[] = " 0123456789";
+    int ii, which;
+
+    put(out, "G01", 4);
+    put(out, code, 4);
+    put_uleb(out, (uint64_t)count - 1);
+    for (which = 0; which < 2; ++which)
+    {
+        if (which)
+            put_uleb(out, (uint64_t)mode);
+        put_uleb(out, ind ? (uint64_t)count : 0);
+        for (ii = 0; ind && ii < count; ++ii)
+            put_uleb(out, (uint64_t)(strchr(symbols, ind[2 * ii + which]) - symbols));
+    }
+}
+
+/** Appends an unpredicted SOC3 chunk for G01, returning its offset. */
+static size_t put_soc3(struct bytes *out, const char *code,
+    const int64_t *vals, const char *ind, int count)
+{
+    struct bytes payload = { .used = 0 };
+
+    put_soc3_start(&payload, code, count, ind, 0);
+    put_packed(&payload, vals, count);
+    return put_chunk(out, "SOC3", &payload);
+}
+
 static void write_file(const struct bytes *file)
 {
     FILE *out = fopen(spec_path, "wb");
@@ -159,6 +300,291 @@ static const int64_t *column(const struct rinex_data *data, int idx, int *p_star
         = range->start < range->end ? data->sv[range->start] : NULL;
     *p_start = sv ? sv->start[idx] : -1;
     return *p_start < 0 ? NULL : data->obs + *p_start;
+}
+
+/* ---- Rate predictors at a leap second ---- */
+
+/** Checks the example in the "Predictor" section of Succinct_RINEX.md. */
+static void test_leap_second(void)
+{
+    static const int64_t phase[5] = { 0, 100, 200, 300, 400 };
+    /* Predictions, or INT64_MIN if not available. */
+    static const int64_t want[3][5] = {
+        { INT64_MIN, 100, 100, INT64_MIN, 100 },
+        { INT64_MIN, 100, 200, 200, INT64_MIN },
+        { 100, 100, INT64_MIN, 100, INT64_MIN },
+    };
+    static const int64_t zeros[5] = { 0 };
+    int stencil, ii;
+
+    for (stencil = 0; stencil < 3; ++stencil)
+    {
+        struct bytes file, payload = { .used = 0 }, unpred = { .used = 0 };
+        struct rinex_data data;
+        const int64_t *obs;
+        int64_t last = 0;
+        size_t refs, target;
+        int n_unpred = 0, start, res, good;
+
+        start_file(&file, 2);
+        put_uleb(&payload, 5);
+        put_sleb(&payload, -1);
+        put_uleb(&payload, 2);
+        put_uleb(&payload, 20161231);
+        put_uleb(&payload, 235958 * UINT64_C(1000000000000));
+        put_sleb(&payload, -1);
+        put_uleb(&payload, 1);
+        put_uleb(&payload, 20170101);
+        put_uleb(&payload, 0);
+        put_chunk(&file, "EPO2", &payload);
+        refs = put_soc3(&file, "L1C", phase, NULL, 5);
+
+        /* The Doppler equals its prediction, or else k + 7. */
+        payload.used = 0;
+        put_soc3_start(&payload, "D1C", 5, NULL, SRNX_PRED_RATE);
+        put_uleb(&payload, 0);  /* reference */
+        put_sleb(&payload, 1);  /* num */
+        put_uleb(&payload, 1);  /* den */
+        put_uleb(&payload, (uint64_t)stencil);
+        put_uleb(&payload, 0);  /* max_span */
+        for (ii = 0; ii < 5; ++ii)
+        {
+            if (want[stencil][ii] != INT64_MIN)
+                continue;
+            put_sleb(&unpred, ii + 7 - last);
+            last = ii + 7;
+            ++n_unpred;
+        }
+        put_uleb(&payload, 0);  /* schema */
+        put_uleb(&payload, 0);  /* gaps */
+        put_uleb(&payload, (uint64_t)n_unpred);
+        put(&payload, unpred.data, unpred.used);
+        put_coded(&payload, zeros, 5 - n_unpred);
+        target = put_chunk(&file, "SOC3", &payload);
+        put_satellite(&file, 5, refs, target);
+        write_file(&file);
+
+        res = srnx_load(spec_path, &data);
+        ok(!res && data.epoch_used == 5 && data.epoch[2].hh_mm == 2359
+            && data.epoch[2].sec_e7 == 600000000, "stencil %d: load (%s)",
+            stencil, res ? data.error : "ok");
+        if (res)
+            continue;
+        obs = column(&data, 1, &start);
+        for (good = obs != NULL, ii = 0; good && ii < 5; ++ii)
+        {
+            int64_t val = want[stencil][ii] == INT64_MIN ? ii + 7
+                : want[stencil][ii];
+            good = obs[ii] == val;
+            if (!good)
+                diag("epoch %d: %lld, want %lld", ii, (long long)obs[ii],
+                    (long long)val);
+        }
+        ok(good, "stencil %d: predictions across a leap second", stencil);
+        free_rinex_data(&data);
+    }
+}
+
+/* ---- The longest span of EPO2 ---- */
+
+/** Checks two epochs that are 2^63 - 1 picoseconds apart, and whose times
+ * are not multiples of 1e-7 s, with the later one first if \a reverse. */
+static void test_longest_span(int reverse)
+{
+    static const uint64_t dates[2] = { 20240101, 20240416 };
+    static const uint64_t times[2] = { 99999, 180252036854875806 };
+    static const int64_t phase[2] = { 0, 9223372036854 };
+    static const int64_t zero = 0;
+    struct bytes file, payload = { .used = 0 };
+    struct rinex_data data;
+    const int64_t *obs;
+    size_t refs, target;
+    int ii, start, res;
+
+    start_file(&file, 2);
+    put_uleb(&payload, 2);
+    for (ii = 0; ii < 2; ++ii)
+    {
+        put_sleb(&payload, 0);
+        put_uleb(&payload, 0);
+        put_uleb(&payload, dates[ii ^ reverse]);
+        put_uleb(&payload, times[ii ^ reverse]);
+    }
+    put_chunk(&file, "EPO2", &payload);
+    refs = put_soc3(&file, "L1C", phase, NULL, 2);
+
+    /* A backward difference is available only for the later epoch, and only
+     * if that is second: 9223372036854 * 1e12 / (2^63 - 1) = 1e6. */
+    payload.used = 0;
+    put_soc3_start(&payload, "D1C", 2, NULL, SRNX_PRED_RATE);
+    put_uleb(&payload, 0);
+    put_sleb(&payload, 1);
+    put_uleb(&payload, 1);
+    put(&payload, "\0\0\0\0", 4); /* stencil, max_span, schema, gaps */
+    put_uleb(&payload, reverse ? 2 : 1);
+    put_sleb(&payload, 5);
+    if (reverse)
+        put_sleb(&payload, 1);
+    put_coded(&payload, &zero, !reverse);
+    target = put_chunk(&file, "SOC3", &payload);
+    put_satellite(&file, 2, refs, target);
+    write_file(&file);
+
+    res = srnx_load(spec_path, &data);
+    obs = res ? NULL : column(&data, 1, &start);
+    ok(obs && obs[0] == 5 && obs[1] == (reverse ? 6 : 1000000),
+        "rate over the longest span%s (%s)", reverse ? ", backward" : "",
+        res ? data.error : "ok");
+    if (!res)
+        free_rinex_data(&data);
+    remove(new_path);
+    ok(run(RNX2SRNX_PATH " --recompress test_srnx_spec.srnx"
+        " test_srnx_spec_new.srnx") == 0
+        && run(RNXCMP_PATH " test_srnx_spec.srnx test_srnx_spec_new.srnx") == 0,
+        "rnx2srnx re-encodes it");
+}
+
+/* ---- Indicators of absent observations ---- */
+
+static void test_blank_indicators(void)
+{
+    static const int64_t phase[4] = { 1, INT64_MIN, INT64_MIN, 2 };
+    static const int64_t doppler[4] = { INT64_MIN, INT64_MIN, INT64_MIN, INT64_MIN };
+    static const char phase_ind[] = " 517   6";
+    static const char doppler_ind[] = "    1  9";
+    static const char want[] =
+        "> 2024 03 01 00 00  0.0000000  0  1\nG01          .001 5\n"
+        "> 2024 03 01 00 00  1.0000000  0  1\nG01              17\n"
+        "> 2024 03 01 00 00  2.0000000  0  1\nG01                              1\n"
+        "> 2024 03 01 00 00  3.0000000  0  1\nG01          .002 6               9\n";
+    static const char *const formats[] = { "", "--soc2", "--socd" };
+    struct bytes file;
+    struct rinex_data data;
+    char command[1024];
+    const char *text;
+    size_t offset[2], len, ii;
+    int start[2], res;
+
+    start_file(&file, 2);
+    put_epochs(&file, 4);
+    offset[0] = put_soc3(&file, "L1C", phase, phase_ind, 4);
+    offset[1] = put_soc3(&file, "D1C", doppler, doppler_ind, 4);
+    put_satellite(&file, 4, offset[0], offset[1]);
+    write_file(&file);
+
+    res = srnx_load(spec_path, &data);
+    ok(!res, "load blank observations with indicators (%s)",
+        res ? data.error : "ok");
+    if (!res)
+    {
+        column(&data, 0, &start[0]);
+        column(&data, 1, &start[1]);
+        for (ii = 0; ii < 4 && start[0] >= 0 && start[1] >= 0; ++ii)
+        {
+            if (data.lli[start[0] + ii] != phase_ind[2 * ii]
+                || data.ssi[start[0] + ii] != phase_ind[2 * ii + 1]
+                || data.lli[start[1] + ii] != doppler_ind[2 * ii]
+                || data.ssi[start[1] + ii] != doppler_ind[2 * ii + 1]
+                || data.obs[start[0] + ii] != phase[ii]
+                || data.obs[start[1] + ii] != INT64_MIN)
+                break;
+        }
+        ok(ii == 4, "columns have the indicators");
+        free_rinex_data(&data);
+    }
+
+    ok(run(SRNX2RNX_PATH " test_srnx_spec.srnx test_srnx_spec.rnx") == 0,
+        "srnx2rnx converts them");
+    text = contents(text_path, &len);
+    text = strstr(text, "END OF HEADER\n");
+    ok(text && !strcmp(text + 14, want), "srnx2rnx writes the indicators");
+    if (text && strcmp(text + 14, want))
+        diag("got:\n%swant:\n%s", text + 14, want);
+
+    for (ii = 0; ii < sizeof formats / sizeof formats[0]; ++ii)
+    {
+        /* rnxcmp must see them in the SRNX file, and in the text. */
+        remove(new_path);
+        snprintf(command, sizeof command, RNX2SRNX_PATH " --recompress %s"
+            " test_srnx_spec.srnx test_srnx_spec_new.srnx", formats[ii]);
+        ok(run(command) == 0, "rnx2srnx --recompress %s", formats[ii]);
+        ok(run(RNXCMP_PATH " test_srnx_spec.srnx test_srnx_spec_new.srnx") == 0
+            && run(RNXCMP_PATH " test_srnx_spec.rnx test_srnx_spec_new.srnx") == 0,
+            "nothing was lost");
+    }
+
+    /* Remove one indicator at a time: only that differs. */
+    for (ii = 0; ii < 2; ++ii)
+    {
+        const char *where = strstr(want, ii ? "17\n" : "9\n");
+        char changed[sizeof want];
+        FILE *out = fopen(text_path, "w");
+
+        strcpy(changed, want);
+        changed[where - want] = ' ';
+        if (!out || fprintf(out, "%s%s", header, changed) < 0 || fclose(out))
+            BAIL_OUT("cannot write %s", text_path);
+        ok(run(RNXCMP_PATH " test_srnx_spec.rnx test_srnx_spec_new.srnx"
+            " >/dev/null") != 0, "rnxcmp reports a lost indicator");
+    }
+}
+
+/* ---- The reserved value ---- */
+
+/** Writes a file with a clock value of \a clock, and L1C that is predicted
+ * as \a clock / 2^63.  Returns the result of loading it. */
+static int load_clock(int64_t clock, struct rinex_data *data)
+{
+    struct bytes file, packed = { .used = 0 }, payload = { .used = 0 };
+    const int64_t zero = 0;
+    size_t offset;
+
+    start_file(&file, 2);
+    put_epochs(&file, 1);
+
+    /* INT64_MIN would be a gap for put_packed(). */
+    put(&packed, "\0", 2);
+    put_coded(&packed, &clock, 1);
+    put_uleb(&payload, 0);
+    put_uleb(&payload, packed.used);
+    put(&payload, packed.data, packed.used);
+    put_chunk(&file, "RCLK", &payload);
+
+    payload.used = 0;
+    put_soc3_start(&payload, "L1C", 1, NULL, SRNX_PRED_CLOCK);
+    put_uleb(&payload, 0);
+    put_sleb(&payload, 1);
+    put_uleb(&payload, UINT64_C(1) << 63);
+    put(&payload, "\0\0", 3);
+    put_coded(&payload, &zero, 1);
+    offset = put_chunk(&file, "SOC3", &payload);
+    put_satellite(&file, 1, offset, 0);
+    write_file(&file);
+    return srnx_load(spec_path, data);
+}
+
+static void test_reserved_value(void)
+{
+    static const int64_t clocks[] = { INT64_MIN + 1, INT64_MAX };
+    struct rinex_data data;
+    const int64_t *obs;
+    size_t ii;
+    int start, res;
+
+    for (ii = 0; ii < 2; ++ii)
+    {
+        res = load_clock(clocks[ii], &data);
+        obs = res ? NULL : column(&data, 0, &start);
+        ok(obs && obs[0] == (ii ? 1 : -1), "clock value %lld (%s)",
+            (long long)clocks[ii], res ? data.error : "ok");
+        if (!res)
+            free_rinex_data(&data);
+    }
+    res = load_clock(INT64_MIN, &data);
+    ok(res && strstr(data.error, "reserved value"),
+        "a clock value of -2^63 is an error (%s)", data.error);
+    if (!res)
+        free_rinex_data(&data);
 }
 
 /* ---- Values near the limits ---- */
@@ -262,6 +688,87 @@ static void test_extreme_values(void)
     }
 }
 
+/* ---- SSIs predicted from the chunk's own values ---- */
+
+static void test_own_reference(void)
+{
+    static const char strengths[] =
+        "     3.04           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n"
+        "G    2 S1C S2W                                              SYS / # / OBS TYPES\n"
+        "                                                            END OF HEADER\n";
+    const int64_t strength = 12;
+    struct bytes file, payload;
+    struct rinex_data data;
+    size_t offset[2];
+    int own, res, start;
+
+    for (own = 0; own < 2; ++own)
+    {
+        payload.used = file.used = 0;
+        put(&payload, "\2\0\0\0\0", 5);
+        put_chunk(&file, "SRNX", &payload);
+        payload.used = 0;
+        put(&payload, strengths, sizeof strengths - 1);
+        put_chunk(&file, "RHDR", &payload);
+        put_epochs(&file, 1);
+
+        /* S2W has a predicted SSI, from S1C or from itself. */
+        offset[0] = put_soc3(&file, "S1C", &strength, NULL, 1);
+        payload.used = 0;
+        put(&payload, "G01\0S2W\0\0\0", 10);
+        put_uleb(&payload, (uint64_t)(1 + own) << 3);
+        put(&payload, "\1\x0b", 2);
+        put_packed(&payload, &strength, 1);
+        offset[1] = put_chunk(&file, "SOC3", &payload);
+        put_satellite(&file, 1, offset[0], offset[1]);
+        write_file(&file);
+
+        res = srnx_load(spec_path, &data);
+        if (own)
+            ok(res && strstr(data.error, "its own SSI reference"),
+                "a SOC3 chunk cannot be its own SSI reference (%s)",
+                res ? data.error : "ok");
+        else
+            ok(!res && column(&data, 1, &start) && data.ssi[start] == '1',
+                "SSI predicted from another signal (%s)", res ? data.error : "ok");
+        if (!res)
+            free_rinex_data(&data);
+    }
+}
+
+/* ---- New and old chunks in one file ---- */
+
+static void test_mixed_columns(void)
+{
+    static const int64_t phase[3] = { 1, 2, 3 };
+    struct bytes file, payload = { .used = 0 }, packed = { .used = 0 };
+    size_t offset[2], ii;
+
+    start_file(&file, 2);
+    put_epochs(&file, 3);
+    offset[0] = put_soc3(&file, "L1C", phase, NULL, 3);
+    put(&payload, "G01", 4);
+    put(&payload, "D1C", 4);
+    put_uleb(&payload, 2);
+    put(&payload, "\0", 2);     /* LLIs, SSIs */
+    put_uleb(&packed, 0);       /* schema */
+    put(&packed, "\xff\x02", 2);
+    for (ii = 0; ii < 3; ++ii)
+        put_sleb(&packed, (int64_t)ii * 1000 - 700);
+    put_uleb(&payload, packed.used);
+    put(&payload, packed.data, packed.used);
+    offset[1] = put_chunk(&file, "SOCD", &payload);
+    put_satellite(&file, 3, offset[0], offset[1]);
+    write_file(&file);
+
+    remove(new_path);
+    ok(run(RNX2SRNX_PATH " --recompress test_srnx_spec.srnx"
+        " test_srnx_spec_new.srnx") == 0,
+        "rnx2srnx re-encodes a file with SOC3 before SOCD");
+    ok(run(RNXCMP_PATH " test_srnx_spec.srnx test_srnx_spec_new.srnx") == 0,
+        "the new file has the same data");
+}
+
 /* ---- Unsupported drafts of version 2.0 ---- */
 
 static void test_drafts(void)
@@ -325,7 +832,7 @@ static void test_bad_satellite(void)
     ends[n_ends++] = file.used;
     put_epochs(&file, 1);
     ends[n_ends++] = file.used;
-    offset = put_socd(&file, "L1C", &phase, 1);
+    offset = put_soc3(&file, "L1C", &phase, NULL, 1);
     ends[n_ends++] = file.used;
     put(&payload, "G01", 4);
     put_sleb(&payload, (int64_t)offset - (int64_t)file.used
@@ -461,7 +968,7 @@ static void check_sdir(int full, uint64_t epoch_add, uint64_t event_add,
         payload.used = 0;
         put(&payload, event, sizeof event - 1);
         events = put_chunk(&file, "EVTF", &payload);
-        offset = put_socd(&file, "L1C", &phase, 1);
+        offset = put_soc3(&file, "L1C", &phase, NULL, 1);
         satellite = file.used;
         put_satellite(&file, 1, offset, 0);
     }
@@ -774,7 +1281,7 @@ static void test_epoch_indexes(void)
     {
         start_file(&file, 2);
         put_epochs(&file, 2);
-        offset = put_socd(&file, "L1C", &phase, 1);
+        offset = put_soc3(&file, "L1C", &phase, NULL, 1);
         payload.used = 0;
         put(&payload, "G01", 4);
         put_sleb(&payload, (int64_t)offset - (int64_t)file.used);
@@ -797,11 +1304,42 @@ static void test_epoch_indexes(void)
     check_readers("EPO2", "a count without epochs");
 }
 
+/** Checks files in which only an observation column is bad. */
+static void test_bad_columns(void)
+{
+    static const char *const what[] = { "good column",
+        "unknown predictor kind", "column without values" };
+    static const char *const want[] = { NULL, "predictor kind 7", "SOC3" };
+    const int64_t phase = 5;
+    struct bytes file, payload;
+    int which;
+
+    for (which = 0; which < 3; ++which)
+    {
+        start_file(&file, 2);
+        put_epochs(&file, 1);
+        payload.used = 0;
+        put_soc3_start(&payload, "L1C", 1, NULL, which == 1 ? 7 : 0);
+        if (which < 2)
+            put_packed(&payload, &phase, 1);
+        put_satellite(&file, 1, put_chunk(&file, "SOC3", &payload), 0);
+        write_file(&file);
+        check_readers(want[which], what[which]);
+    }
+}
+
 int main(void)
 {
     plan(NO_PLAN);
 
+    test_leap_second();
+    test_longest_span(0);
+    test_longest_span(1);
+    test_blank_indicators();
+    test_reserved_value();
     test_extreme_values();
+    test_own_reference();
+    test_mixed_columns();
     test_drafts();
     test_bad_satellite();
     test_no_epochs();
@@ -810,6 +1348,7 @@ int main(void)
     test_sdir_itself();
     test_bad_integers();
     test_epoch_indexes();
+    test_bad_columns();
 
     remove(spec_path);
     remove(new_path);

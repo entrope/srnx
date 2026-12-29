@@ -233,9 +233,9 @@ error instead.
 `--recompress` re-encodes a current file anyway, for example to apply
 different compression options.
 
-The library reads both.  A `SOC2` column is decoded completely when it
-is opened (its blocks hold up to 2048 values, and predictions need the
-reference column), and each `srnx_reader` caches the reference columns
+The library reads all three kinds of chunk.  A `SOC2` or `SOC3` column is decoded
+completely when it is opened (its blocks hold up to 2048 values, and
+predictions need the reference column), and each `srnx_reader` caches the reference columns
 it decodes until it is closed.
 
 ### rnx2srnx_search

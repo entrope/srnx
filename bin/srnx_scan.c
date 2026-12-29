@@ -195,13 +195,14 @@ typedef struct {
     uint64_t count;
 } scale_entry;
 
-/* Counts for SOC2 chunks. */
+/* Counts for SOC2 or SOC3 chunks. */
 typedef struct {
     uint64_t    count;
-    uint64_t    kind_count[3];      /* by predictor kind */
+    uint64_t    kind_count[5];      /* by predictor kind */
     uint64_t    ssi_ref_count;
     uint64_t    scale_count;        /* chunks with a scale */
-    uint64_t    order_count[3][8];  /* [predictor kind][delta order] */
+    uint64_t    filter_count;       /* chunks with a filter */
+    uint64_t    order_count[5][8];  /* [predictor kind][delta order] */
 } soc_stats_t;
 
 typedef struct {
@@ -209,9 +210,10 @@ typedef struct {
     int         epo2_count;
     int         sdir_count;
     int         evtf_count;
+    int         rclk_count;
     int         sate_count;
     uint64_t    socd_count;
-    soc_stats_t soc2;
+    soc_stats_t soc2, soc3;
     uint64_t    total_epochs;
     scale_entry scales[256];
     int         n_scales;
@@ -221,11 +223,12 @@ typedef struct {
     uint64_t    sleb_run_hist[130]; /* index 0 unused; index 129 = ">128" */
 } file_stats_t;
 
-/** Counts the modes and schema of a SOC2 chunk with the payload \a rptr to
- * \a end, but does not walk its blocks.
+/** Counts the modes and schema of a SOC2 chunk, or a SOC3 chunk if \a soc3,
+ * with the payload \a rptr to \a end, but does not walk its blocks.
  * \returns Zero, or -1 (having counted nothing) if the payload is invalid.
  */
-static int scan_soc2(const char *rptr, const char *end, soc_stats_t *stats)
+static int scan_soc(const char *rptr, const char *end, int soc3,
+    soc_stats_t *stats)
 {
     uint64_t mode, kind, packed_len, schema;
 
@@ -234,8 +237,8 @@ static int scan_soc2(const char *rptr, const char *end, soc_stats_t *stats)
         || skip_sized(&rptr, end)           /* LLIs */
         || next_uleb128(&rptr, end, &mode))
         return -1;
-    kind = mode & 3;
-    if (kind > SRNX_PRED_RATE)
+    kind = mode & (soc3 ? 7 : 3);
+    if (kind > (soc3 ? SRNX_PRED_RATE_CLOCK : SRNX_PRED_RATE))
     {
         printf("  WARNING: unknown predictor kind %" PRIu64 "\n", kind);
         return -1;
@@ -244,25 +247,36 @@ static int scan_soc2(const char *rptr, const char *end, soc_stats_t *stats)
     /* Skip the SSIs and predictor fields to the delta order. */
     if (skip_sized(&rptr, end))
         return -1;
-    if (kind != SRNX_PRED_NONE)
+    if (kind != SRNX_PRED_NONE && kind != SRNX_PRED_CLOCK)
     {
         /* Reference, num and den, and maybe stencil and max_span. */
         if (skip_leb128(&rptr, end, kind != SRNX_PRED_VALUE ? 5 : 3))
             return -1;
     }
-    if (next_uleb128(&rptr, end, &packed_len)
-        || packed_len > (uint64_t)(end - rptr))
-        return -1;
-    end = rptr + packed_len;
+    if (kind >= SRNX_PRED_CLOCK)
+    {
+        /* Clock column, num and den. */
+        if (skip_leb128(&rptr, end, 3))
+            return -1;
+    }
+    if (!soc3)
+    {
+        if (next_uleb128(&rptr, end, &packed_len)
+            || packed_len > (uint64_t)(end - rptr))
+            return -1;
+        end = rptr + packed_len;
+    }
     if (next_uleb128(&rptr, end, &schema))
         return -1;
 
-    if (mode >> 2)
+    if (mode >> (soc3 ? 3 : 2))
         stats->ssi_ref_count++;
     stats->kind_count[kind]++;
     stats->order_count[kind][schema & 7]++;
     if (schema & 8)
         stats->scale_count++;
+    if (soc3 && (schema & SOC3_SCHEMA_FILTER))
+        stats->filter_count++;
     return 0;
 }
 
@@ -468,7 +482,7 @@ static void scan_file(const char *filename, file_stats_t *stats)
         const char *fourcc = chunk;
         int64_t offset = chunk - data;
         const char *end;
-        uint64_t plen;
+        uint64_t plen, last;
         int n_sat, res = 0;
 
         rptr = read_chunk_header(data, chunk, walk_end, chunk_digest_length,
@@ -510,7 +524,20 @@ static void scan_file(const char *filename, file_stats_t *stats)
         else if (memcmp(fourcc, "SOC2", 4) == 0)
         {
             stats->soc2.count++;
-            res = scan_soc2(rptr, end, &stats->soc2);
+            res = scan_soc(rptr, end, 0, &stats->soc2);
+        }
+        else if (memcmp(fourcc, "SOC3", 4) == 0)
+        {
+            stats->soc3.count++;
+            res = scan_soc(rptr, end, 1, &stats->soc3);
+        }
+        else if (memcmp(fourcc, "RCLK", 4) == 0)
+        {
+            stats->rclk_count++;
+            res = next_uleb128(&rptr, end, &last);
+            if (!res)
+                printf("RCLK: %" PRIu64 " receiver clock columns, %" PRIu64
+                    " bytes\n", last + 1, plen);
         }
         else
         {
@@ -530,7 +557,8 @@ static void soc_merge(soc_stats_t *agg, const soc_stats_t *stats)
     agg->count         += stats->count;
     agg->ssi_ref_count += stats->ssi_ref_count;
     agg->scale_count   += stats->scale_count;
-    for (int k = 0; k < 3; k++)
+    agg->filter_count  += stats->filter_count;
+    for (int k = 0; k < 5; k++)
     {
         agg->kind_count[k] += stats->kind_count[k];
         for (int i = 0; i < 8; i++)
@@ -544,9 +572,11 @@ static void agg_merge(file_stats_t *agg, const file_stats_t *stats)
     agg->epo2_count   += stats->epo2_count;
     agg->sdir_count   += stats->sdir_count;
     agg->evtf_count   += stats->evtf_count;
+    agg->rclk_count   += stats->rclk_count;
     agg->sate_count   += stats->sate_count;
     agg->socd_count   += stats->socd_count;
     soc_merge(&agg->soc2, &stats->soc2);
+    soc_merge(&agg->soc3, &stats->soc3);
     agg->total_epochs += stats->total_epochs;
 
     for (int i = 0; i < stats->n_scales; i++)
@@ -598,20 +628,25 @@ static void print_block_header(int i, uint64_t count)
         printf("  0x%02X (reserved): %" PRIu64 "\n", i, count);
 }
 
-/** Prints the counts of SOC2 chunks. */
-static void print_soc2(const soc_stats_t *soc)
+/** Prints the counts of \a fourcc chunks, which have \a n_kinds kinds of
+ * predictors. */
+static void print_soc(const char *fourcc, const soc_stats_t *soc, int n_kinds)
 {
-    static const char *const kinds[3] = { "none", "value", "rate" };
+    static const char *const kinds[5] = {
+        "none", "value", "rate", "clock", "rate and clock"
+    };
 
-    printf("  SOC2: %" PRIu64 "\n", soc->count);
+    printf("  %s: %" PRIu64 "\n", fourcc, soc->count);
     if (soc->count == 0)
         return;
     printf("    predictor kinds:");
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < n_kinds; k++)
         printf("%s %s %" PRIu64, k ? "," : "", kinds[k], soc->kind_count[k]);
     printf("\n    SSI references: %" PRIu64 "\n", soc->ssi_ref_count);
     printf("    scales: %" PRIu64 "\n", soc->scale_count);
-    for (int k = 0; k < 3; k++)
+    if (n_kinds > 3)
+        printf("    filters: %" PRIu64 "\n", soc->filter_count);
+    for (int k = 0; k < n_kinds; k++)
     {
         printf("    delta orders (predictor kind %d):", k);
         for (int i = 0; i < 8; i++)
@@ -628,9 +663,11 @@ static void print_summary(const file_stats_t *agg)
         printf("  EPO2: %d\n", agg->epo2_count);
     printf("  SDIR: %d\n", agg->sdir_count);
     printf("  EVTF: %d\n", agg->evtf_count);
+    printf("  RCLK: %d\n", agg->rclk_count);
     printf("  SATE: %d\n", agg->sate_count);
     printf("  SOCD: %" PRIu64 "\n", agg->socd_count);
-    print_soc2(&agg->soc2);
+    print_soc("SOC2", &agg->soc2, 3);
+    print_soc("SOC3", &agg->soc3, 5);
 
     printf("\nTotal epochs: %" PRIu64 "\n", agg->total_epochs);
 

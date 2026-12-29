@@ -7,7 +7,8 @@
  * then checks that SOC2 and SOCD conversions load back exactly, that the
  * expected SOC2 features were used, that newer minor versions are
  * accepted but newer major versions are not, and that corrupted SOC2
- * payloads fail cleanly.
+ * payloads fail cleanly.  Also checks the arithmetic and token tables that
+ * SOC3 chunks (revision 2.0) need.
  */
 
 #include "rinex/rinex.h"
@@ -428,6 +429,50 @@ static void check_predictor_arithmetic(void)
         bad_rate, n_avail, n_unavail, n_ratio);
 }
 
+/* Checks rnx_rational_value()'s rounding of ties. */
+static void check_rational_value(void)
+{
+    static const struct rnx_rational away = { 125, 2, 0 }, even = { 125, 2, 1 };
+    static const struct rnx_rational thirds = { 1000, 6, 1 };
+
+    ok(rnx_rational_value(&away, 1) == 63 && rnx_rational_value(&away, 3) == 188
+        && rnx_rational_value(&away, -1) == -63
+        && rnx_rational_value(&away, 2) == 125, "ties away from zero");
+    ok(rnx_rational_value(&even, 1) == 62 && rnx_rational_value(&even, 3) == 188
+        && rnx_rational_value(&even, -1) == -62
+        && rnx_rational_value(&even, 2) == 125, "ties to even");
+    ok(rnx_rational_value(&thirds, 1) == 167 && rnx_rational_value(&thirds, 2) == 333
+        && rnx_rational_value(&thirds, 3) == 500, "steps of 1/6");
+}
+
+/* Checks that the tables for SOC3 tokens are complete, and that
+ * every state can follow each token. */
+static void check_tables(void)
+{
+    const uint32_t (*tables)[RNX_TANS_SIZE] = rnx_tans_tables();
+    int table, ii, bad_sums = 0, bad_states = 0;
+
+    for (table = 0; table < RNX_TANS_TABLES; ++table)
+    {
+        int sum = 0, reach[256] = { 0 };
+
+        for (ii = 0; ii < RNX_TANS_TOKENS; ++ii)
+            sum += rnx_tans_freq[table][ii];
+        bad_sums += sum != RNX_TANS_SIZE;
+        for (ii = 0; ii < RNX_TANS_SIZE; ++ii)
+        {
+            uint32_t ee = tables[table][ii];
+            if (RNX_TANS_NEXT(ee) + (1u << RNX_TANS_BITS(ee)) > RNX_TANS_SIZE)
+                bad_states++;
+            reach[RNX_TANS_BASE(ee)] += 1 << RNX_TANS_BITS(ee);
+        }
+        for (ii = 0; ii < 256; ++ii)
+            bad_states += reach[ii] != 0 && reach[ii] != RNX_TANS_SIZE;
+    }
+    ok(bad_sums == 0, "token tables have %d states each", RNX_TANS_SIZE);
+    ok(bad_states == 0, "token tables reach every state from every token");
+}
+
 /* Mutates SOC2 payload bytes; loading must fail or succeed, never crash. */
 static void fuzz_soc2(int iterations)
 {
@@ -533,6 +578,8 @@ int main(void)
     check_versions();
     check_without_sdir(&text, "SATE");
     fuzz_soc2(3000);
+    check_rational_value();
+    check_tables();
 
     free_rinex_data(&text);
     remove(rnx_path);

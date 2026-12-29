@@ -12,6 +12,9 @@ add_custom_target(coverage
     COMMAND ${GENHTML} --demangle-cpp -o coverage coverage.info
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
+# This has to try linking, to find out whether libc has the thread functions, so
+# it must come before the next command.
+find_package(Threads REQUIRED)
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 
 message(CHECK_START "Checking for NEON support")
@@ -57,6 +60,7 @@ add_library(rinex SHARED
     rinex/rinex_stdio.c
     rinex/rnx_parse.c
     rinex/rnx_priv.c
+    rinex/rnx_tans.c
     rinex/srnx.c
     rinex/srnx_parse.c
     rinex/transpose.c
@@ -68,7 +72,8 @@ set_target_properties(rinex PROPERTIES
     SOVERSION ${PROJECT_VERSION})
 target_include_directories(rinex PRIVATE ${BLAKE3_INCLUDE_DIRS})
 target_link_directories(rinex PRIVATE ${BLAKE3_LIBRARY_DIRS})
-target_link_libraries(rinex PRIVATE ${BLAKE3_LIBRARIES})
+target_link_libraries(rinex PRIVATE ${BLAKE3_LIBRARIES}
+    Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     target_compile_options(rinex PRIVATE -msse4.2)
 endif()
@@ -292,6 +297,13 @@ target_compile_definitions(test_soc2 PRIVATE
 add_dependencies(test_soc2 rnx2srnx)
 add_test(NAME soc2 COMMAND test_soc2)
 set_property(TEST soc2 PROPERTY LABELS function)
+
+add_executable(test_tans test/test_tans.c)
+target_link_libraries(test_tans rinex tap)
+target_compile_definitions(test_tans PRIVATE
+    SPEC_PATH="${CMAKE_CURRENT_SOURCE_DIR}/Succinct_RINEX.md")
+add_test(NAME tans COMMAND test_tans)
+set_property(TEST tans PROPERTY LABELS function)
 
 add_executable(test_picosec test/test_picosec.c)
 target_link_libraries(test_picosec rinex tap)
