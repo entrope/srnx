@@ -1085,38 +1085,21 @@ const char *rinex_load(struct rinex_stream *stream, struct rinex_data *out)
                 lli = p->lli[jj + ll];
                 ssi = p->ssi[jj + ll];
 
-                if (obs < RINEX_MIN_OBS && (lli != ' ' || ssi != ' '))
+                /* A signal gets a column once it has anything to hold.  A
+                 * blank observation can still have indicators.  Values from
+                 * SRNX may be beyond what RINEX text can hold. */
+                if (p_sv->start[kk] < 0)
                 {
-                    if (!out->n_dropped_flags++)
-                    {
-                        char when[64];
-                        snprintf(out->warning, sizeof out->warning,
-                            "blank observation with indicators '%c%c' for %s %.3s at %s",
-                            lli, ssi, p_sv->id, p_sys->obs[kk],
-                            rnx_format_epoch(when, &p->epoch));
-                    }
+                    if (obs == INT64_MIN && lli == ' ' && ssi == ' ')
+                        continue;
+                    errmsg = rnx_load_alloc_obs(out, p_sv, kk);
+                    if (errmsg)
+                        goto fail_errmsg;
                 }
-
-                if (obs >= RINEX_MIN_OBS)
-                {
-                    if (p_sv->start[kk] < 0)
-                    {
-                        errmsg = rnx_load_alloc_obs(out, p_sv, kk);
-                        if (errmsg)
-                            goto fail_errmsg;
-                    }
-                    ofs = p_sv->start[kk] + p_sv->obs_used;
-                    out->obs[ofs] = obs;
-                    out->lli[ofs] = lli;
-                    out->ssi[ofs] = ssi;
-                }
-                else if (p_sv->start[kk] >= 0)
-                {
-                    ofs = p_sv->start[kk] + p_sv->obs_used;
-                    out->obs[ofs] = INT64_MIN;
-                    out->lli[ofs] = ' ';
-                    out->ssi[ofs] = ' ';
-                }
+                ofs = p_sv->start[kk] + p_sv->obs_used;
+                out->obs[ofs] = obs;
+                out->lli[ofs] = lli;
+                out->ssi[ofs] = ssi;
             }
 
             ++p_sv->obs_used;

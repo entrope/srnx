@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22 FATAL_ERROR)
 cmake_policy(VERSION 3.22)
-project(rinex VERSION 0.1 DESCRIPTION "RINEX parsing library in C")
+project(rinex VERSION 0.2 DESCRIPTION "RINEX parsing library in C")
 include(CTest)
 include_directories(${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/libtap)
 
@@ -61,6 +61,11 @@ add_library(rinex SHARED
     rinex/srnx_parse.c
     rinex/transpose.c
     python/rinex_bridge.c)
+# Programs use only the version of the library that they were built with, so
+# increase the project version whenever a public structure or function changes.
+set_target_properties(rinex PROPERTIES
+    VERSION ${PROJECT_VERSION}
+    SOVERSION ${PROJECT_VERSION})
 target_include_directories(rinex PRIVATE ${BLAKE3_INCLUDE_DIRS})
 target_link_directories(rinex PRIVATE ${BLAKE3_LIBRARY_DIRS})
 target_link_libraries(rinex PRIVATE ${BLAKE3_LIBRARIES})

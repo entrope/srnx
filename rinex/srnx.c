@@ -3663,19 +3663,12 @@ int srnx_load(const char *filename, struct rinex_data *out)
                 }
                 p_sv->start[jj] = pos;
 
+                /* Missing observations can still have indicators. */
                 for (kk = 0; kk < slots[jj].n_values && kk < p_sv->obs_used; ++kk)
                 {
                     out->obs[pos + kk] = slots[jj].obs[kk];
-                    if (slots[jj].obs[kk] == INT64_MIN)
-                    {
-                        out->lli[pos + kk] = ' ';
-                        out->ssi[pos + kk] = ' ';
-                    }
-                    else
-                    {
-                        out->lli[pos + kk] = slots[jj].lli[kk];
-                        out->ssi[pos + kk] = slots[jj].ssi[kk];
-                    }
+                    out->lli[pos + kk] = slots[jj].lli[kk];
+                    out->ssi[pos + kk] = slots[jj].ssi[kk];
                 }
                 /* Fill any remaining slots with missing markers. */
                 for (; kk < p_sv->obs_used; ++kk)

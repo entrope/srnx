@@ -687,9 +687,7 @@ static rinex_error_t srnx_v1_read(struct rinex_parser *p_)
             }
             else
             {
-                /* Absent observation: INT64_MIN with blank LLI/SSI,
-                 * matching the text and CRX parsers.
-                 */
+                /* The satellite has nothing at all for this signal. */
                 value = INT64_MIN;
                 lli = ' ';
                 ssi = ' ';
@@ -697,7 +695,7 @@ static rinex_error_t srnx_v1_read(struct rinex_parser *p_)
 
             if (slot[jj] < 0)
             {
-                if (value != INT64_MIN)
+                if (value != INT64_MIN || lli != ' ' || ssi != ' ')
                 {
                     rnx_errorf(p_, "%.3s has a value for code %d, which is not in effect",
                         sv->name.name, jj);

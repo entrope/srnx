@@ -253,8 +253,8 @@ static int collect_active_sats(
 }
 
 /** Format the obs/lli/ssi at code index \a code into \a buf.
- * Writes 16 spaces if the satellite never observed this code or the
- * observation for this epoch is missing.
+ * Writes 16 spaces if the satellite never observed this code.  If only the
+ * value for this epoch is missing, there may still be indicators.
  */
 static void format_one_obs(
     char buf[17],
@@ -275,6 +275,8 @@ static void format_one_obs(
     if (obs == INT64_MIN)
     {
         fill_blank_observation(buf);
+        buf[14] = data->lli[start + as->obs_idx];
+        buf[15] = data->ssi[start + as->obs_idx];
         return;
     }
     format_observation(buf, obs,

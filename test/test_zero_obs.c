@@ -4,9 +4,8 @@
  *
  * Checks that the RINEX, CRINEX and SRNX parsers report an explicit
  * 0.000 as a present zero and a blank field as INT64_MIN (keeping any
- * LLI/SSI it has), that rinex_load() and rnx2srnx keep the zeros and
- * warn about blank fields with indicators, and that SRNX round trips
- * through srnx2rnx, rnxcmp and rinex-merge keep the zeros.
+ * LLI/SSI it has), and that rinex_load(), rnx2srnx, srnx2rnx, rnxcmp and
+ * rinex-merge keep both the zeros and those indicators.
  */
 
 #include "rinex/rinex.h"
@@ -171,7 +170,6 @@ static const char *srnx_path = "test_zero_obs.srnx";
 static const char *socd_path = "test_zero_obs_socd.srnx";
 static const char *back_path = "test_zero_obs_back.rnx";
 static const char *merge_path = "test_zero_obs_merge.rnx";
-static const char *log_path = "test_zero_obs.log";
 
 static int write_file(const char *path, const char *text)
 {
@@ -239,10 +237,9 @@ static int build_reference(int *p_flagged)
 }
 
 /* Reads \a path with rinex_open() and compares every observation with
- * ref[].  With \a drop_flags, a blank field is expected to have blank
- * indicators (as after a trip through SRNX).
+ * ref[].
  */
-static void check_parser(const char *path, int drop_flags, const char *what)
+static void check_parser(const char *path, const char *what)
 {
     struct rinex_stream *stream = rinex_mmap_stream(path);
     struct rinex_parser *p = NULL;
@@ -285,16 +282,13 @@ static void check_parser(const char *path, int drop_flags, const char *what)
                 int64_t obs = p->obs[sv->obs_0 + kk];
                 char lli = p->lli[sv->obs_0 + kk];
                 char ssi = p->ssi[sv->obs_0 + kk];
-                int blank_flags = drop_flags && want->obs == INT64_MIN;
-                char want_lli = blank_flags ? ' ' : want->lli;
-                char want_ssi = blank_flags ? ' ' : want->ssi;
 
                 n_zeros += obs == 0;
-                if (obs != want->obs || lli != want_lli || ssi != want_ssi)
+                if (obs != want->obs || lli != want->lli || ssi != want->ssi)
                 {
                     diag("%s: epoch %d C%02d obs %d: %lld '%c%c', want %lld '%c%c'",
                         what, ep, sat_num[ss], kk, (long long)obs, lli, ssi,
-                        (long long)want->obs, want_lli, want_ssi);
+                        (long long)want->obs, want->lli, want->ssi);
                     bad++;
                 }
             }
@@ -308,7 +302,7 @@ static void check_parser(const char *path, int drop_flags, const char *what)
 }
 
 /* Checks the columns that rinex_load_file() makes from \a path. */
-static void check_load(const char *path, int n_dropped, const char *what)
+static void check_load(const char *path, const char *what)
 {
     struct rinex_data data;
     const struct rinex_satellite_data *sv;
@@ -320,13 +314,6 @@ static void check_load(const char *path, int n_dropped, const char *what)
     ok(err == NULL, "%s: load (%s)", what, err ? err : "ok");
     if (err)
         return;
-    cmp_ok(data.n_dropped_flags, "==", n_dropped,
-        "%s: counts blank fields with indicators", what);
-    if (n_dropped)
-    {
-        ok(strstr(data.warning, "'1 ' for C11 D2I at 2024-03-01 12:00:05") != NULL,
-            "%s: warning names the first one (%s)", what, data.warning);
-    }
 
     sys = &data.sys['C' & 31];
     for (ss = 0; ss < N_SATS; ++ss)
@@ -342,34 +329,22 @@ static void check_load(const char *path, int n_dropped, const char *what)
         {
             for (ep = 0; ep < N_EPOCHS; ++ep)
             {
+                const struct cell *want = &ref[ep][ss][kk];
                 int64_t obs = data.obs[sv->start[kk] + ep];
-                if (obs != ref[ep][ss][kk].obs)
+                char lli = data.lli[sv->start[kk] + ep];
+                char ssi = data.ssi[sv->start[kk] + ep];
+                if (obs != want->obs || lli != want->lli || ssi != want->ssi)
                 {
-                    diag("%s: epoch %d C%02d obs %d: %lld, want %lld", what,
-                        ep, sat_num[ss], kk, (long long)obs,
-                        (long long)ref[ep][ss][kk].obs);
+                    diag("%s: epoch %d C%02d obs %d: %lld '%c%c', want %lld '%c%c'",
+                        what, ep, sat_num[ss], kk, (long long)obs, lli, ssi,
+                        (long long)want->obs, want->lli, want->ssi);
                     bad++;
                 }
             }
         }
     }
-    ok(bad == 0, "%s: columns hold zeros and INT64_MIN as in the file", what);
+    ok(bad == 0, "%s: columns hold zeros, INT64_MIN and indicators as in the file", what);
     free_rinex_data(&data);
-}
-
-/* Returns nonzero if \a path contains \a needle. */
-static int file_contains(const char *path, const char *needle)
-{
-    char buf[4096];
-    FILE *in = fopen(path, "r");
-    size_t len;
-
-    if (!in)
-        return 0;
-    len = fread(buf, 1, sizeof buf - 1, in);
-    fclose(in);
-    buf[len] = '\0';
-    return strstr(buf, needle) != NULL;
 }
 
 int main(void)
@@ -385,40 +360,38 @@ int main(void)
     ok(write_file(crx_path, zero_crx) == 0, "wrote %s", crx_path);
 
     /* The text and CRINEX parsers keep zeros, blanks and indicators. */
-    check_parser(rnx_path, 0, "RINEX");
-    check_parser(crx_path, 0, "CRINEX");
+    check_parser(rnx_path, "RINEX");
+    check_parser(crx_path, "CRINEX");
 
-    /* Columns keep zeros, but not indicators of blank fields. */
-    check_load(rnx_path, N_FLAGGED, "RINEX load");
-    check_load(crx_path, N_FLAGGED, "CRINEX load");
+    /* So do columns. */
+    check_load(rnx_path, "RINEX load");
+    check_load(crx_path, "CRINEX load");
 
-    /* rnx2srnx keeps the zeros, and warns about the indicators. */
+    /* So does rnx2srnx. */
     remove(srnx_path);
-    ok(run(RNX2SRNX_PATH " %s %s 2>test_zero_obs.log", rnx_path, srnx_path) == 0,
+    ok(run(RNX2SRNX_PATH " %s %s", rnx_path, srnx_path) == 0,
         "rnx2srnx converts RINEX");
-    ok(file_contains(log_path, "dropped indicators of 2 blank observations"),
-        "rnx2srnx warns about blank fields with indicators");
-    check_parser(srnx_path, 1, "SRNX");
-    check_load(srnx_path, 0, "SRNX load");
+    check_parser(srnx_path, "SRNX");
+    check_load(srnx_path, "SRNX load");
     ok(run(RNXCMP_PATH " %s %s >/dev/null 2>&1", rnx_path, srnx_path) == 0,
         "rnxcmp: RINEX matches SRNX");
 
     remove(socd_path);
     ok(run(RNX2SRNX_PATH " --socd %s %s 2>/dev/null", crx_path, socd_path) == 0,
         "rnx2srnx --socd converts CRINEX");
-    check_parser(socd_path, 1, "SRNX (SOCD)");
+    check_parser(socd_path, "SRNX (SOCD)");
     ok(run(RNXCMP_PATH " %s %s >/dev/null 2>&1", crx_path, socd_path) == 0,
         "rnxcmp: CRINEX matches SOCD SRNX");
 
-    /* srnx2rnx writes the zeros back as 0.000. */
+    /* srnx2rnx writes the zeros back as 0.000, and the indicators. */
     ok(run(SRNX2RNX_PATH " %s %s", srnx_path, back_path) == 0,
         "srnx2rnx converts back to RINEX");
-    check_parser(back_path, 1, "SRNX to RINEX");
+    check_parser(back_path, "SRNX to RINEX");
 
     /* rinex-merge keeps zeros and blank fields with indicators. */
     ok(run(RINEX_MERGE_PATH " -o %s %s", merge_path, rnx_path) == 0,
         "rinex-merge copies a single input");
-    check_parser(merge_path, 0, "rinex-merge");
+    check_parser(merge_path, "rinex-merge");
 
     remove(rnx_path);
     remove(crx_path);
@@ -426,7 +399,6 @@ int main(void)
     remove(socd_path);
     remove(back_path);
     remove(merge_path);
-    remove(log_path);
 
     done_testing();
     return exit_status();

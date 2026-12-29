@@ -1028,8 +1028,7 @@ static int soc2_same_band(const struct rinex_system_data *p_sys,
     for (jj = 0; jj < p_sys->n_obs; ++jj)
     {
         const char *oc = p_sys->obs[jj];
-        if (jj == skip || oc[0] != type || oc[1] != code[1]
-            || sv->start[jj] < 0)
+        if (jj == skip || oc[0] != type || oc[1] != code[1] || !present[jj])
         {
             continue;
         }
@@ -1335,7 +1334,7 @@ static int soc2_plan_sv(const struct rinex_data *data,
         if (sv->start[jj] < 0 || oc[0] != 'L'
             || !soc2_freq_hz(sys, oc[1], glo_chan))
             continue;
-        if (ref < 0 || present[jj] > present[ref])
+        if (present[jj] > (ref < 0 ? 0 : present[ref]))
             ref = jj;
     }
 
@@ -3030,11 +3029,6 @@ static int load_input(const char input_name[], struct rinex_data *data)
         err = rinex_load_file(input_name, data);
     else
         err = rinex_load(input, data);
-    if (!err && data->n_dropped_flags)
-    {
-        fprintf(stderr, "Warning: %s: dropped indicators of %d blank observations; first: %s\n",
-            input_name, data->n_dropped_flags, data->warning);
-    }
 
 out:
     if (err)

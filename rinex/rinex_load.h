@@ -26,6 +26,8 @@
  *      epoch where some other signal was observed from the satellite.
  *    - `lli` holds the loss-of-lock (LLI) indicator as an ASCII character.
  *    - `ssi` holds the signal-strength (SSI) indicator as an ASCII character.
+ *    - A missing observation can still have indicators.  A signal has no
+ *      column for a satellite only if it never had a value or an indicator.
  */
 
 /** rinex_range holds a pair of indices in some other array. */
@@ -115,6 +117,8 @@ struct rinex_event
  * from a RINEX file. Only flag-0 observations populate the columns;
  * complete flag-1 and flag-6 records are preserved as RINEX text in event[].
  */
+/* Callers allocate this, so changing its layout breaks programs built
+ * earlier: increase the project version in CMakeLists.txt. */
 struct rinex_data
 {
     /** error holds a formatted error message with epoch context.
@@ -122,17 +126,6 @@ struct rinex_data
      * by rinex_load() itself when an error occurs.
      */
     char error[256];
-
-    /** warning describes the first blank observation whose LLI or SSI
-     * was not blank, or is empty if there was none.  The columns cannot
-     * hold indicators without a value, so rinex_load() drops them.
-     */
-    char warning[256];
-
-    /** n_dropped_flags counts the blank observations described by
-     * \a warning.
-     */
-    int n_dropped_flags;
 
     /** file_header contains a copy of the file header, with '\n' after
      * each line.

@@ -170,8 +170,10 @@ struct rinex_parser
      *   obs[i] >= RINEX_MIN_OBS && obs[i] <= RINEX_MAX_OBS
      *
      * (Values outside [RINEX_MIN_OBS, RINEX_MAX_OBS] other than
-     * INT64_MIN do not occur in valid files and must also be treated
-     * as missing.)
+     * INT64_MIN do not occur in valid RINEX files and should also be
+     * treated as missing.  SRNX files can hold them, so a program that
+     * does not write RINEX text may instead keep them, and test only for
+     * INT64_MIN, as rinex_load() does.)
      *
      * This is only valid when \a epoch.flag is 0, 1 or 6.  The
      * indexing is determined by #sats.

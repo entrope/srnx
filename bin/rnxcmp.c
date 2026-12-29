@@ -596,8 +596,8 @@ static const struct rinex_sv_info *find_sat(
 }
 
 /** Fetch observation \a idx of \a sv in the current record of \a p,
- * using the parser's missing-value convention (0 with blank indicators)
- * if \a idx is -1 (the file does not list that code).
+ * using the parser's missing-value convention (INT64_MIN) with blank
+ * indicators if \a idx is -1 (the file does not list that code).
  */
 static void event_value(
     const struct rinex_parser *p,
@@ -608,7 +608,7 @@ static void event_value(
 {
     if (idx < 0 || idx >= p->n_obs[sv->system & 31])
     {
-        *obs = 0;
+        *obs = INT64_MIN;
         *lli = *ssi = ' ';
         return;
     }
@@ -1030,17 +1030,6 @@ int main(int argc, char *argv[])
         fprintf(stderr, "Unable to load %s: %s\n", file2_name, err);
         free_rinex_data(&data1);
         return EXIT_FAILURE;
-    }
-
-    if (data1.n_dropped_flags)
-    {
-        fprintf(stderr, "Warning: %s: dropped indicators of %d blank observations; first: %s\n",
-            file1_name, data1.n_dropped_flags, data1.warning);
-    }
-    if (data2.n_dropped_flags)
-    {
-        fprintf(stderr, "Warning: %s: dropped indicators of %d blank observations; first: %s\n",
-            file2_name, data2.n_dropped_flags, data2.warning);
     }
 
     /* Compare the two files. */
