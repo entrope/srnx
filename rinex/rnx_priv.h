@@ -179,8 +179,9 @@ static inline int64_t rnx_days_from_civil(int yy, int mm, int dd)
 }
 
 /** Timestamp of \a ep in units of 1e-7 s, continuous across days (two-digit
- * years are interpreted as in RINEX 2).  SOC2 rate predictors use
- * differences of these. */
+ * years are interpreted as in RINEX 2).  SOC2 rate predictors use differences
+ * of these.  Every day counts as 86400 s, even if it had a leap second, as
+ * Succinct_RINEX.md says: 23:59:60 is the same time as the next 00:00:00. */
 static inline int64_t rnx_epoch_time_e7(const struct rinex_epoch *ep)
 {
     int ymd = ep->yyyy_mm_dd;

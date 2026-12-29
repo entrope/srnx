@@ -740,11 +740,102 @@ static void test_span_carry(void)
         && epochs[2].sec_e7 == 605000000,
         "EPOC spans keep the leap second 23:59:60 (res %d)", res);
 
+    /* That second follows 23:59:59 whatever minute a step starts in. */
+    size = one_span(payload, 2, -120, 20161231, 23 * ps_hour + 58 * ps_min);
+    res = decode_epo2(payload, size, &epochs, &count);
+    ok(res == 0 && count == 2 && epochs[1].hh_mm == 2359
+        && epochs[1].sec_e7 == 600000000,
+        "an EPO2 step of 2 minutes reaches 23:59:60 (res %d)", res);
+    size = one_span(payload, 2, -36005, 20161231,
+        13 * e7_hour + 59 * e7_min + 550000000);
+    res = decode_epochs("EPOC", payload, size, &epochs, &count);
+    ok(res == 0 && count == 2 && epochs[1].hh_mm == 2359
+        && epochs[1].sec_e7 == 600000000,
+        "an EPOC step of 10 hours reaches 23:59:60 (res %d)", res);
+
+    /* Nothing can follow it on the same day. */
+    size = one_span(payload, 2, -1, 20161231,
+        23 * ps_hour + 59 * ps_min + 60000000000000ULL);
+    res = decode_epo2(payload, size, &epochs, &count);
+    ok(res == SRNX_CORRUPT, "EPO2 steps past 23:59:60 are rejected (res %d)", res);
+    size = one_span(payload, 2, -121, 20161231, 23 * ps_hour + 58 * ps_min);
+    res = decode_epo2(payload, size, &epochs, &count);
+    ok(res == SRNX_CORRUPT, "EPO2 steps to 24:00:01 are rejected (res %d)", res);
+
+    /* A span can start at 24:00:00, but not step from there. */
+    size = one_span(payload, 1, 0, 20161231, 24 * ps_hour);
+    res = decode_epo2(payload, size, &epochs, &count);
+    ok(res == 0 && count == 1 && epochs[0].hh_mm == 2400
+        && epochs[0].sec_e7 == 0,
+        "an EPO2 span at 24:00:00 keeps that time (res %d)", res);
+    size = one_span(payload, 2, 0, 20161231, 24 * ps_hour);
+    res = decode_epo2(payload, size, &epochs, &count);
+    ok(res == SRNX_CORRUPT, "EPO2 steps from 24:00:00 are rejected (res %d)", res);
+
     /* Two hours from 23:30 would be 25:30. */
     size = one_span(payload, 2, -7200, 20241001, 23 * e7_hour + 30 * e7_min);
     res = decode_epochs("EPOC", payload, size, &epochs, &count);
     ok(res == SRNX_CORRUPT, "EPOC steps past the end of the day are rejected (res %d)", res);
     free(epochs);
+}
+
+/* Epochs at the end of a day keep their times through SRNX, even those that
+ * RINEX files should not have. */
+static void test_end_of_day(void)
+{
+    static const char *const times[][3] = {
+        { "23 58  0.0000000", "23 59 60.0000000", NULL },
+        { "23 58 30.0000000", "23 59 60.0000000", NULL },
+        { "23 59 59.5000000", "23 59 60.0000000", "23 59 60.5000000" },
+        { "23 59  0.0000000", "23 59 30.0000000", "24  0  0.0000000" },
+        { "12 33  0.0000000", "12 34 60.0000000", NULL }
+    };
+    static const char *const late[] = { "23 59 61.0000000",
+        "24  0  0.0000001", "24 30  0.0000000", "25  0  0.0000000" };
+    static const char *const args[] = { "", "--soc2" };
+    size_t ii, jj, kk;
+    char cmd[1024];
+
+    for (ii = 0; ii < sizeof times / sizeof times[0]; ++ii)
+    {
+        FILE *out = fopen("picosec_day.rnx", "w");
+        if (!out)
+            BAIL_OUT("cannot write picosec_day.rnx");
+        fprintf(out, "%-60sRINEX VERSION / TYPE\n%-60sSYS / # / OBS TYPES\n"
+            "%-60sEND OF HEADER\n",
+            "     3.04           OBSERVATION DATA    G", "G    1 C1C", "");
+        for (jj = 0; jj < 3 && times[ii][jj]; ++jj)
+            fprintf(out, "> 2016 12 31 %s  0  1\nG01  20000000.123\n",
+                times[ii][jj]);
+        fclose(out);
+        for (kk = 0; kk < 2; ++kk)
+        {
+            remove("picosec_day.srnx");
+            snprintf(cmd, sizeof cmd, "%s %s picosec_day.rnx picosec_day.srnx"
+                " && %s picosec_day.rnx picosec_day.srnx", RNX2SRNX_PATH,
+                args[kk], RNXCMP_PATH);
+            ok(system(cmd) == 0, "rnx2srnx %s keeps %s after %s", args[kk],
+                times[ii][jj - 1], times[ii][jj - 2]);
+        }
+    }
+
+    for (ii = 0; ii < sizeof late / sizeof late[0]; ++ii)
+    {
+        FILE *out = fopen("picosec_day.rnx", "w");
+        if (!out)
+            BAIL_OUT("cannot write picosec_day.rnx");
+        fprintf(out, "%-60sRINEX VERSION / TYPE\n%-60sSYS / # / OBS TYPES\n"
+            "%-60sEND OF HEADER\n> 2016 12 31 %s  0  1\nG01  20000000.123\n",
+            "     3.04           OBSERVATION DATA    G", "G    1 C1C", "", late[ii]);
+        fclose(out);
+        remove("picosec_day.srnx");
+        snprintf(cmd, sizeof cmd, "%s picosec_day.rnx picosec_day.srnx 2>&1"
+            " | grep -q 'past the end of the day'", RNX2SRNX_PATH);
+        ok(system(cmd) == 0 && access("picosec_day.srnx", F_OK) != 0,
+            "rnx2srnx refuses %s", late[ii]);
+    }
+    remove("picosec_day.rnx");
+    remove("picosec_day.srnx");
 }
 
 static void test_epo2_decoding(void)
@@ -851,6 +942,7 @@ int main(void)
     test_rate_predictor();
     test_epo2_decoding();
     test_span_carry();
+    test_end_of_day();
     test_restart_list();
 
     remove(ps_path);

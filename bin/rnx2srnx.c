@@ -212,6 +212,9 @@ static int64_t epoch_sec_ticks(const struct rinex_epoch *ep, int epo2)
 
 /** Check if two epochs are in the same span (same interval, in ticks of
  * EPO2 if \a epo2 or else of EPOC, and no minute rollover boundary).
+ *
+ * Leap seconds, and times that are not valid, start new spans: readers
+ * would change some of them, or might not agree, if a step led there.
  */
 static int same_span(const struct rinex_epoch *prev,
     const struct rinex_epoch *cur, int64_t interval, int epo2)
@@ -221,6 +224,9 @@ static int same_span(const struct rinex_epoch *prev,
     int64_t expected_sec;
 
     if (cur->yyyy_mm_dd != prev->yyyy_mm_dd)
+        return 0;
+    if (epoch_sec_ticks(cur, epo2) >= minute || cur->hh_mm % 100 >= 60
+        || cur->hh_mm >= 2400)
         return 0;
     expected_sec = prev_sec + interval;
     if (expected_sec >= minute && prev_sec < minute)
@@ -3316,6 +3322,26 @@ out:
     return status;
 }
 
+/** Returns the index of the first epoch in \a data at a time that SRNX does
+ * not allow: 23:59:61 or later, except for exactly 24:00:00.  Returns -1 if
+ * there is none. */
+static int find_late_epoch(const struct rinex_data *data)
+{
+    int ii;
+
+    for (ii = 0; ii < data->epoch_used; ++ii)
+    {
+        const struct rinex_epoch *ep = &data->epoch[ii];
+
+        if (ep->hh_mm < 2359 || (ep->hh_mm == 2359
+                && ep->sec_e7 < 61 * RNX_TICKS_PER_SEC_E7)
+            || (ep->hh_mm == 2400 && !ep->sec_e7 && !ep->sec_ps))
+            continue;
+        return ii;
+    }
+    return -1;
+}
+
 /** Converts \a data, loaded from \a input_name by load_input(), to SRNX
  * in \a output_name, and frees it.
  *
@@ -3334,7 +3360,7 @@ static int rnx2srnx(const char input_name[], struct rinex_data *p_data,
     struct sdir_entry *sdir_entries = NULL;
     signed char glo_chan[100];
     int n_sdir = 0, sdir_alloc = 0;
-    int sys_idx, res, status = 0, epo2;
+    int sys_idx, res, status = 0, epo2, ii;
 
     scratch_init(&scratch);
 
@@ -3351,6 +3377,15 @@ static int rnx2srnx(const char input_name[], struct rinex_data *p_data,
 
     /* GLONASS frequency channels for SOC2 predictors. */
     soc2_parse_glo_chan(data.file_header, data.file_header_len, glo_chan);
+
+    ii = find_late_epoch(&data);
+    if (ii >= 0)
+    {
+        char when[64];
+        fprintf(stderr, "%s: epoch %s is past the end of the day\n",
+            input_name, rnx_format_epoch(when, &data.epoch[ii]));
+        status = 1; goto done;
+    }
 
     /* SRNX 2.0 always uses EPO2, and SRNX 1.x never does. */
     epo2 = epochs_need_epo2(&data);
