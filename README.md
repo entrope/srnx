@@ -245,10 +245,37 @@ predictions need the reference column), and each `srnx_reader` caches the refere
 it decodes until it is closed.
 
 When it re-encodes SRNX, `rnx2srnx` copies auxiliary chunks, such as
-raw navigation messages, without decoding them.  It refuses to
+navigation messages from `sbf2srnx --navm`, without decoding them.  It refuses to
 re-encode a file with other data that it does not recognize, rather than
 lose it, and it cannot copy an unrecognized chunk if `--chunk-digest`
 selects a different digest than the input has.
+
+### sbf2srnx
+
+Converts Septentrio Binary Format (SBF) files, which may be compressed, to
+one SRNX file:
+
+```bash
+sbf2srnx -v -o ohfh1000.srnx OHFH100?.25_.gz
+```
+
+Observations come from `MeasEpoch` blocks, and the RINEX 3.05 header from
+`ReceiverSetup` and `PVTGeodetic`.  `--rinex=<file>` also writes them as
+RINEX text.  Epochs whose measurements the receiver scrambled, because it did
+not have permission to output them, are skipped with a warning.
+
+`--navm` also writes raw navigation messages, as `NAVM` chunks (see
+`Succinct_RINEX.md`).  This is not the default because messages from a network
+of receivers, which mostly see the same ones, are better kept in a format made
+for that.  It supports LNAV, CNAV on L2C and L5, Galileo F/NAV and I/NAV,
+SBAS on L1 and L5, GLONASS on L1 and L2, and BeiDou D1, B-CNAV1 and
+B-CNAV2.  Messages from other signals are ignored, and so are BeiDou D2
+messages.  GLONASS satellites whose slot the receiver did not know are
+named from their own messages.
+`--no-failed` omits messages that fail their parity or CRC.
+
+`srnx_scan` summarizes the messages in a file, and `rinex/srnx_nav.h` has
+the functions for reading and writing them.
 
 ### srnx_fit_tables
 

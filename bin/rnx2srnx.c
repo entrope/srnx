@@ -2,7 +2,7 @@
  * Copyright 2021 Michael Poole.
  * SPDX-License-Identifier: MIT-Modern-Variant
  *
- * Built twice from this one source file (see CMakeLists.txt):
+ * Built three times from this one source file (see CMakeLists.txt):
  *
  *   rnx2srnx        - the real converter.  Writes an actual .srnx file.
  *   rnx2srnx_search - built with -DRNX2SRNX_SEARCH.  A clone that amortizes
@@ -19,8 +19,10 @@
  *     where <tuple> is dash-separated, e.g. "8-16-32-64-128".
  *     With --soc2, observation chunks are costed as SOC2 (cross-signal
  *     prediction, SSI references, split-Rice blocks) instead of SOCD.
+ *   sbf2srnx        - built with -DRNX2SRNX_ENCODER, which leaves out main()
+ *     and what only it uses, and keeps the encoder that rnx2srnx.h declares.
  *
- * The two builds share the LEB128 helpers, the delta-matrix computation,
+ * rnx2srnx and rnx2srnx_search share the LEB128 helpers, the delta-matrix computation,
  * and the block-choice types; everything else (in particular the DP core,
  * sparse table, and scratch-buffer types) is duplicated under the
  * RNX2SRNX_SEARCH guard below because the two variants need incompatible
@@ -28,6 +30,7 @@
  * rnx_priv.h; rnx2srnx_search uses a runtime tuple bounded by --max-block).
  */
 
+#include "bin/rnx2srnx.h"
 #include "bin/tans_plan.h"
 #include "rinex/digest.h"
 #include "rinex/rinex_load.h"
@@ -302,6 +305,7 @@ static void next_epoch_span(const struct rinex_data *data, int start,
         * (uint64_t)(100 * ticks) + (uint64_t)epoch_sec_ticks(e0, epo2);
 }
 
+#if !defined(RNX2SRNX_ENCODER)
 /** Checks whether \a data has flag-1 epochs but spans too long for EPO2.
  * Unless something else needs EPO2, the file can still be written as SRNX
  * 1.x, with those epochs in EVTF (see rinex_settle_restarts()).
@@ -330,6 +334,7 @@ static int epochs_have_ps(const struct rinex_data *data)
     }
     return 0;
 }
+#endif
 
 /** Finds the first flag-1 epoch of \a data from index \a start on.
  * \returns Its index, or data->epoch_used if there are no more.
@@ -351,6 +356,7 @@ struct sdir_entry
 
 /* ---- Digest flag parser (shared) ---- */
 
+#if !defined(RNX2SRNX_ENCODER)
 static int parse_digest_flag(const char *arg, const char *prefix, int *out)
 {
     size_t plen = strlen(prefix);
@@ -376,6 +382,7 @@ static int parse_digest_flag(const char *arg, const char *prefix, int *out)
     *out = (int)id;
     return 1;
 }
+#endif
 
 /* ---- SLEB128-run search (shared) ---- */
 
@@ -680,6 +687,7 @@ static double g_order_margin = 0.05;
  * (--pred-margin=<percent>); negative ("off") means always code both. */
 static double g_pred_margin = 0.05;
 
+#if !defined(RNX2SRNX_ENCODER)
 /** Parses a --<name>=<percent> margin option into \a *out (as a
  * fraction; "off" is negative); returns 1 if \a arg was that option. */
 static int parse_margin(const char *arg, const char *prefix, double *out)
@@ -704,7 +712,9 @@ static int parse_margin(const char *arg, const char *prefix, double *out)
     *out = value / 100;
     return 1;
 }
+#endif
 
+#if !defined(RNX2SRNX_ENCODER)
 /** Parses an --order-search= option; returns 1 if \a arg was one. */
 static int parse_order_search(const char *arg)
 {
@@ -721,6 +731,7 @@ static int parse_order_search(const char *arg)
     }
     return 1;
 }
+#endif
 
 /** Cheap estimate of the best delta order for the \a count values whose
  * delta matrix (stride \a count) is \a delta_matrix: the order minimizing
@@ -1468,6 +1479,7 @@ static int soc2_plan_sv(const struct rinex_data *data,
     return soc2_plan_same_type(data, sv, p_sys, glo_chan, t7, plans);
 }
 
+#if !defined(RNX2SRNX_ENCODER)
 /* ---- Input files (shared) ---- */
 
 /** Opens an SRNX input, by name if it is a plain file.
@@ -1646,11 +1658,19 @@ static const char *load_epochs(struct input_file *in, int old_restarts,
     return err;
 }
 
+#endif /* !defined(RNX2SRNX_ENCODER) */
+
 #if !defined(RNX2SRNX_SEARCH)
 /* ============================================================
  * rnx2srnx: the real converter.  Writes an actual SRNX file.
  * ============================================================
  */
+
+#if defined(RNX2SRNX_ENCODER)
+# define PROGRAM_NAME "sbf2srnx"
+#else
+# define PROGRAM_NAME "rnx2srnx"
+#endif
 
 /* Output filename for cleanup on fatal error. */
 static const char *g_output_name;
@@ -1664,6 +1684,7 @@ static enum
     FORMAT_SOCD  /* --socd */
 } g_format = FORMAT_SOC3;
 
+#if !defined(RNX2SRNX_ENCODER)
 /* Nonzero (--recompress) to re-encode SRNX input even if it is already
  * the version that would be written. */
 static int g_recompress;
@@ -1671,6 +1692,7 @@ static int g_recompress;
 /* Exit status when an SRNX input is not re-encoded because it is
  * already the version that would be written (or newer). */
 #define EXIT_ALREADY_CURRENT 2
+#endif
 
 /* ---- Output buffer ----
  *
@@ -1693,7 +1715,7 @@ _Noreturn static void fail_and_exit(const char *fmt, ...)
     va_list ap;
 
     va_start(ap, fmt);
-    fprintf(stderr, "rnx2srnx: ");
+    fprintf(stderr, PROGRAM_NAME ": ");
     vfprintf(stderr, fmt, ap);
     fprintf(stderr, "\n");
     va_end(ap);
@@ -4104,16 +4126,6 @@ static size_t write_sdir_chunk(struct mmbuf *mm, size_t epoc_offset,
 
 /* ---- Write auxiliary chunks ---- */
 
-/** aux_chunk is an auxiliary chunk to write. */
-struct aux_chunk
-{
-    char fourcc[5];
-    int whole;          /* nonzero if data is a whole chunk with its digest */
-    uint64_t key;       /* for the ADIR entry */
-    const char *data;   /* payload, or the whole chunk */
-    size_t len;
-};
-
 /** Writes auxiliary chunks, setting \a offset[ii] to the offset of each. */
 static void write_aux_chunks(struct mmbuf *mm, const struct aux_chunk *aux,
     int n_aux, size_t *offset)
@@ -4231,6 +4243,7 @@ static int has_columns(const struct rinex_data *data)
     return 0;
 }
 
+#if !defined(RNX2SRNX_ENCODER)
 /** Decides whether to re-encode an SRNX input of version \a major.\a minor,
  * going by its version alone (but see has_old_restarts()).
  * Version 1.2 is how files with EPO2 were marked before that became
@@ -4444,6 +4457,8 @@ out:
     return status;
 }
 
+#endif /* !defined(RNX2SRNX_ENCODER) */
+
 /** Returns the index of the first epoch in \a data at a time that SRNX does
  * not allow: 23:59:61 or later, except for exactly 24:00:00.  Returns -1 if
  * there is none. */
@@ -4464,15 +4479,8 @@ static int find_late_epoch(const struct rinex_data *data)
     return -1;
 }
 
-/** Converts \a data, loaded from \a input_name by load_input(), to SRNX
- * in \a output_name, and frees it.
- *
- * \a output_name must not exist yet.  This also writes the \a n_aux
- * auxiliary chunks \a aux[].
- *
- * \returns Zero on success, or EXIT_FAILURE on error.
- */
-static int rnx2srnx(const char input_name[], struct rinex_data *p_data,
+/* Doc comment in rnx2srnx.h. */
+int rnx2srnx(const char input_name[], struct rinex_data *p_data,
     const char output_name[], const struct aux_chunk *aux, int n_aux)
 {
     struct rinex_data data = *p_data;
@@ -4692,6 +4700,7 @@ done:
     return status;
 }
 
+#if !defined(RNX2SRNX_ENCODER)
 /* ---- Filename helpers ---- */
 
 static int is_rinex_file_name(const char name[], size_t len)
@@ -4921,6 +4930,7 @@ int main(int argc, char *argv[])
     free(output_name);
     return res ? EXIT_FAILURE : EXIT_SUCCESS;
 }
+#endif /* !defined(RNX2SRNX_ENCODER) */
 
 #else /* defined(RNX2SRNX_SEARCH) */
 /* ============================================================
@@ -5730,6 +5740,7 @@ struct file_ctx
      * the GLONASS SLOT / FRQ # header record, or GLO_CHAN_UNKNOWN. */
     signed char glo_chan[100];
 };
+
 
 static void sig_cache_free(struct sig_cache *sc)
 {

@@ -110,6 +110,10 @@ add_executable(rnx2srnx_search bin/rnx2srnx.c)
 target_compile_definitions(rnx2srnx_search PRIVATE RNX2SRNX_SEARCH)
 target_link_libraries(rnx2srnx_search rinex)
 
+add_executable(sbf2srnx bin/sbf2srnx.c bin/rnx2srnx.c bin/tans_plan.c)
+target_compile_definitions(sbf2srnx PRIVATE RNX2SRNX_ENCODER)
+target_link_libraries(sbf2srnx rinex m)
+
 add_executable(srnx_fit_tables bin/srnx_fit_tables.c bin/tans_plan.c)
 target_link_libraries(srnx_fit_tables rinex m Threads::Threads)
 
@@ -361,6 +365,15 @@ target_link_directories(test_srnx_nav PRIVATE ${ZSTD_LIBRARY_DIRS})
 target_link_libraries(test_srnx_nav rinex tap ${ZSTD_LIBRARIES})
 add_test(NAME srnx_nav COMMAND test_srnx_nav)
 set_property(TEST srnx_nav PROPERTY LABELS function)
+
+add_executable(test_sbf2srnx test/test_sbf2srnx.c)
+target_link_libraries(test_sbf2srnx rinex tap m)
+target_compile_definitions(test_sbf2srnx PRIVATE
+    SBF2SRNX_PATH="$<TARGET_FILE:sbf2srnx>"
+    RNX2SRNX_PATH="$<TARGET_FILE:rnx2srnx>")
+add_dependencies(test_sbf2srnx sbf2srnx rnx2srnx)
+add_test(NAME sbf2srnx COMMAND test_sbf2srnx)
+set_property(TEST sbf2srnx PROPERTY LABELS function)
 
 # Run each test in its own directory.  Tests write temporary files with
 # fixed names, and some programs are run by more than one test, so this
