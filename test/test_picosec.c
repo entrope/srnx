@@ -433,11 +433,11 @@ static void test_srnx(void)
     if (err)
         return;
 
-    /* SOC2 (the default), SOCD and digest-free files all use EPO2. */
+    /* SOC3 (the default), SOCD and digest-free files all use EPO2. */
     unlink(srnx_path);
     res = run("\"" RNX2SRNX_PATH "\" %s %s", ps_path, srnx_path);
     ok(res == 0, "rnx2srnx converts picosecond epochs");
-    check_layout(srnx_path, 2, 0, "EPO2", "SOC2 output");
+    check_layout(srnx_path, 2, 0, "EPO2", "SOC3 output");
     unlink(socd_path);
     res = run("\"" RNX2SRNX_PATH "\" --socd %s %s", ps_path, socd_path);
     ok(res == 0, "rnx2srnx --socd converts picosecond epochs");
@@ -532,7 +532,20 @@ static void test_srnx(void)
     unlink(srnx_path);
     res = run("\"" RNX2SRNX_PATH "\" %s %s", plain_path, srnx_path);
     ok(res == 0, "rnx2srnx converts epochs without picoseconds");
-    check_layout(srnx_path, 1, 1, "EPOC", "output without picoseconds");
+    check_layout(srnx_path, 2, 0, "EPO2", "output without picoseconds");
+    err = rinex_load_file(plain_path, &plain_text);
+    res = err ? -1 : srnx_load(srnx_path, &loaded);
+    ok(res == 0 && same_epochs(&plain_text, &loaded, 0)
+        && same_data(&plain_text, &loaded),
+        "EPO2 file without picoseconds matches the text");
+    if (res == 0)
+        free_rinex_data(&loaded);
+    if (!err)
+        free_rinex_data(&plain_text);
+    unlink(srnx_path);
+    res = run("\"" RNX2SRNX_PATH "\" --soc2 %s %s", plain_path, srnx_path);
+    ok(res == 0, "rnx2srnx --soc2 converts them");
+    check_layout(srnx_path, 1, 1, "EPOC", "--soc2 without picoseconds");
     err = rinex_load_file(plain_path, &plain_text);
     res = err ? -1 : srnx_load(srnx_path, &loaded);
     ok(res == 0 && same_epochs(&plain_text, &loaded, 0)

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT-Modern-Variant
  */
 
-#include "rinex/rnx_priv.h"
+#include "bin/tans_plan.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,6 +65,8 @@ static int valid_tables(const uint16_t (*freq)[RNX_TANS_TOKENS], int n_rows)
 int main(void)
 {
     static uint16_t rows[RNX_TANS_TABLES + 1][RNX_TANS_TOKENS];
+    const uint16_t some[2][RNX_TANS_TOKENS] = { { 256, 184, 72 }, { 1, 511 } };
+    int32_t costs[RNX_TANS_TOKENS * 2];
     int count;
 
     ok(valid_tables(rnx_tans_freq, RNX_TANS_TABLES),
@@ -72,6 +74,12 @@ int main(void)
     count = read_rows(SPEC_PATH, rows, RNX_TANS_TABLES + 1);
     ok(count == RNX_TANS_TABLES && !memcmp(rows, rnx_tans_freq,
         sizeof rnx_tans_freq), "Succinct_RINEX.md has the same tables");
+
+    /* 256 * log2(512 / 184) = 377.98, and for 72 it is 724.499. */
+    tans_costs(costs, some, 2);
+    ok(costs[0] == 256 && costs[1] == 2304 && costs[2] == 378
+        && costs[3] == 1 && costs[4] == 724 && costs[5] > 1000000,
+        "costs of tokens");
 
     done_testing();
     return exit_status();

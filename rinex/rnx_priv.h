@@ -997,6 +997,10 @@ int srnx_get_presence_runs(
     int *p_obs_count
 );
 
+/** Checks whether \a srnx has any SOC2 or SOCD chunks.  Problems with the
+ * file count as "no". */
+int srnx_has_old_columns(struct srnx_reader *srnx);
+
 /** Fills \a n_obs[32] (indexed the same way as rinex_parser.n_obs) from
  * \a srnx's already-parsed RHDR observation-code tables.
  *

@@ -1,4 +1,5 @@
-/** test_soc2.c - SOC2 (SRNX revision 1.1) round trips and robustness.
+/** test_soc2.c - SOC2 (SRNX revision 1.1) and SOC3 (revision 2.0) round trips
+ * and robustness.
  * Copyright 2026 Michael Poole.
  * SPDX-License-Identifier: MIT-Modern-Variant
  *
@@ -7,8 +8,7 @@
  * then checks that SOC2 and SOCD conversions load back exactly, that the
  * expected SOC2 features were used, that newer minor versions are
  * accepted but newer major versions are not, and that corrupted SOC2
- * payloads fail cleanly.  Also checks the arithmetic and token tables that
- * SOC3 chunks (revision 2.0) need.
+ * payloads fail cleanly.  Then does the same for the SOC3 chunks of SRNX 2.0.
  */
 
 #include "rinex/rinex.h"
@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <tap.h>
 
 #ifndef RNX2SRNX_PATH
@@ -36,6 +37,11 @@ static const char *socd_path = "test_soc2_socd.srnx";
 static const char *raw_path = "test_soc2_raw.srnx";
 static const char *bad_path = "test_soc2_bad.srnx";
 
+/* Are signal strengths in steps of 1/32 dB (S1C, with ties to even) and
+ * 1/16 dB (others, with ties away from zero)?  This also adds gaps in
+ * satellite 3's L2W, D2W and S2W, each followed by an LLI for L2W. */
+static int fine_strengths;
+
 /* Deterministic noise in [-1, 1). */
 static double noise(unsigned *state)
 {
@@ -43,12 +49,25 @@ static double noise(unsigned *state)
     return ((*state >> 8) & 0xFFFF) / 32768.0 - 1.0;
 }
 
+/* LLI for the next value that field() writes. */
+static char next_lli = ' ';
+
 static void field(FILE *out, double value, int present, char ssi)
 {
     if (present)
-        fprintf(out, "%14.3f %c", value, ssi);
+    {
+        fprintf(out, "%14.3f%c%c", value, next_lli, ssi);
+        next_lli = ' ';
+    }
     else
         fprintf(out, "%16s", "");
+}
+
+/* Rounds \a value to a multiple of 1/\a per_db, then to three decimals. */
+static double strength_step(double value, int per_db, int even)
+{
+    struct rnx_rational rs = { 1000, per_db, even };
+    return rnx_rational_value(&rs, llround(value * per_db)) / 1000.0;
 }
 
 static void write_rinex(void)
@@ -75,7 +94,7 @@ static void write_rinex(void)
         for (ss = 0; ss < N_SATS; ++ss)
         {
             double tt = ee, range, rate, s1, s2, code_noise, dopp_noise;
-            int l1_present;
+            int l1_present, l2_present;
 
             if (ss == 1 && ee >= 40 && ee < 45)
                 continue;
@@ -84,9 +103,17 @@ static void write_rinex(void)
             s1 = 44.0 + 6.0 * sin(tt / 15.0 + ss);
             /* S1W and S2W are equal, but too noisy to predict otherwise. */
             s2 = s1 - 4.0 + noise(&s_rng);
+            if (fine_strengths)
+            {
+                s1 = strength_step(s1, 32, 1);
+                s2 = strength_step(s2, 16, 0);
+            }
             /* Satellite 1's L1C is missing for two epochs, so its C1C has
              * no prediction there (an unpredicted-values block). */
             l1_present = !(ss == 0 && (ee == 30 || ee == 31));
+
+            l2_present = !(fine_strengths && ss == 2
+                && ((ee >= 10 && ee < 13) || ee == 50));
 
             /* Most pseudorange and Doppler noise is common to both bands, so
              * the second band is best predicted from the first. */
@@ -102,10 +129,12 @@ static void write_rinex(void)
             field(out, s1, 1, (char)('0' + (int)(s1 / 6)));
             field(out, s2, 1, ' ');
             field(out, range + code_noise + 0.01 * noise(&rng), 1, ' ');
-            field(out, range * f2 / c - 2000.0 * (ss + 1), 1,
+            if (fine_strengths && ss == 2 && (ee == 13 || ee == 51))
+                next_lli = '1';
+            field(out, range * f2 / c - 2000.0 * (ss + 1), l2_present,
                 (char)('0' + (int)(s2 / 6)));
-            field(out, (-rate * f1 / c + dopp_noise) * f2 / f1, 1, ' ');
-            field(out, s2, 1, ' ');
+            field(out, (-rate * f1 / c + dopp_noise) * f2 / f1, l2_present, ' ');
+            field(out, s2, l2_present, ' ');
             fputc('\n', out);
         }
     }
@@ -445,6 +474,272 @@ static void check_rational_value(void)
         && rnx_rational_value(&thirds, 3) == 500, "steps of 1/6");
 }
 
+/* How many SOC3 chunks use each part of the format. */
+struct soc3_counts
+{
+    int chunks, fractions, filters, gaps, unpredicted, kinds[8];
+};
+
+/* Counts the features of the SOC3 chunks in \a raw_path. */
+static struct soc3_counts count_soc3(void)
+{
+    struct soc3_counts counts = { 0 };
+    struct chunk_info chunks[64];
+    unsigned char *buf;
+    size_t len;
+    int ii;
+
+    buf = read_file(raw_path, &len);
+    if (!buf)
+        BAIL_OUT("cannot read %s", raw_path);
+    counts.chunks = list_chunks(buf, len, "SOC3", chunks, 64);
+    for (ii = 0; ii < counts.chunks; ++ii)
+    {
+        static const int n_fields[8] = { 0, 3, 5, 3, 8 };
+        const unsigned char *pp = buf + chunks[ii].payload + 8;
+        uint64_t skip, schema, kind;
+
+        uleb(&pp);                          /* count - 1 */
+        skip = uleb(&pp);                   /* LLIs */
+        pp += skip;
+        kind = uleb(&pp) & 7;
+        counts.kinds[kind]++;
+        skip = uleb(&pp);                   /* SSIs */
+        pp += skip;
+        for (skip = n_fields[kind]; skip > 0; --skip)
+            uleb(&pp);                      /* predictor fields */
+        schema = uleb(&pp);
+        if (schema & SOC3_SCHEMA_SCALE)
+        {
+            uleb(&pp);
+            counts.fractions += uleb(&pp) > 3;
+        }
+        if (schema & SOC3_SCHEMA_FILTER)
+        {
+            counts.filters++;
+            for (skip = 4; skip > 0; --skip)
+                uleb(&pp);
+        }
+        skip = uleb(&pp);
+        counts.gaps += skip != 0;
+        for (skip *= 2; skip > 0; --skip)
+            uleb(&pp);
+        counts.unpredicted += kind && uleb(&pp);
+    }
+    ok(len > 7 && buf[5] == 2 && buf[6] == 0, "file with SOC3 has version 2.0");
+    ok(list_chunks(buf, len, "SOC2", chunks, 64) == 0
+        && list_chunks(buf, len, "SOCD", chunks, 64) == 0,
+        "file with SOC3 has no SOC2 or SOCD");
+    free(buf);
+    return counts;
+}
+
+static void fuzz_chunks(const char *fourcc, size_t skip, int iterations);
+static void check_without_sdir(const struct rinex_data *text, const char *what);
+static void check_batch(const char *what);
+
+/* Checks that \a raw_path, with SOC3 chunks, loads like \a text by
+ * every means. */
+static void check_loads(const struct rinex_data *text, const char *what)
+{
+    struct rinex_data data;
+    struct rinex_stream *stream;
+    const char *err;
+    int res;
+
+    res = srnx_load(raw_path, &data);
+    ok(res == 0 && same_data(text, &data),
+        "%s: values, LLIs and SSIs match (%s)", what, res ? data.error : "ok");
+    free_rinex_data(&data);
+
+    stream = rinex_mmap_stream(raw_path);
+    err = stream ? rinex_load(stream, &data) : "no stream";
+    ok(err == NULL && same_data(text, &data),
+        "%s: streaming parser reads it like the text (%s)", what, err ? err : "ok");
+    if (!err)
+        free_rinex_data(&data);
+    if (stream)
+        stream->destroy(stream);
+
+    check_without_sdir(text, what);
+    check_batch(what);
+}
+
+/* Checks SOC3 chunks, including fractional scales. */
+static void check_soc3(void)
+{
+    struct rinex_data text, data;
+    struct soc3_counts counts;
+    char cmd[1024];
+    const char *err;
+    int res;
+
+    fine_strengths = 1;
+    write_rinex();
+    fine_strengths = 0;
+    err = rinex_load_file(rnx_path, &text);
+    if (err)
+        BAIL_OUT("synthetic RINEX did not load: %s", err);
+
+    /* With digests, as is usual, then without them for the rest. */
+    ok(convert("", raw_path) == 0, "convert to SOC3 by default");
+    res = srnx_load(raw_path, &data);
+    ok(res == 0 && same_data(&text, &data), "SOC3 with digests (%s)",
+        res ? data.error : "ok");
+    free_rinex_data(&data);
+    ok(convert("--chunk-digest=0 --file-digest=0", raw_path) == 0,
+        "convert to SOC3 without digests");
+    check_loads(&text, "SOC3");
+
+    /* SRNX 1.1 input is re-encoded by default, but SOC3 input is not. */
+    convert("--soc2", bad_path);
+    remove("soc3_again.srnx");
+    snprintf(cmd, sizeof cmd, "\"%s\" %s soc3_again.srnx",
+        RNX2SRNX_PATH, bad_path);
+    ok(system(cmd) == 0, "SRNX 1.1 is re-encoded");
+    remove("soc3_again.srnx");
+    snprintf(cmd, sizeof cmd, "\"%s\" %s soc3_again.srnx 2>/dev/null",
+        RNX2SRNX_PATH, raw_path);
+    res = system(cmd);
+    ok(WIFEXITED(res) && WEXITSTATUS(res) == 2, "SOC3 is current");
+    snprintf(cmd, sizeof cmd, "\"%s\" --recompress --soc2 %s soc3_again.srnx",
+        RNX2SRNX_PATH, raw_path);
+    ok(system(cmd) == 0, "SOC3 converts back to SOC2");
+    res = srnx_load("soc3_again.srnx", &data);
+    ok(res == 0 && same_data(&text, &data), "SOC2 from SOC3 matches (%s)",
+        res ? data.error : "ok");
+    free_rinex_data(&data);
+    remove("soc3_again.srnx");
+
+    counts = count_soc3();
+    ok(counts.chunks == N_SATS * 9, "one SOC3 chunk per signal (%d)", counts.chunks);
+    ok(counts.fractions == N_SATS * 3, "signal strengths have fractional scales"
+        " (%d chunks)", counts.fractions);
+    ok(counts.filters > 0, "filters used (%d chunks)", counts.filters);
+    ok(counts.gaps > 0, "gaps listed (%d chunks)", counts.gaps);
+    ok(counts.unpredicted > 0, "unpredicted values listed (%d chunks)",
+        counts.unpredicted);
+    ok(counts.kinds[1] > 0 && counts.kinds[2] > 0,
+        "value and rate predictors used (%d, %d chunks)",
+        counts.kinds[1], counts.kinds[2]);
+    fuzz_chunks("SOC3", 8, 6000);
+    free_rinex_data(&text);
+}
+
+/* Checks SOC3 chunks with enough values to have four interleaved states and
+ * the largest blocks, and with a few values so far from the others that they
+ * need escapes.  C1C is smooth, L1C is noise, which a delta order cannot
+ * reduce, S1C is constant but for a gap, and C2W has the extreme values. */
+static void check_long(void)
+{
+    const int n_epochs = 9001;
+    struct rinex_data text;
+    FILE *out = fopen(rnx_path, "w");
+    const char *err;
+    unsigned rng = 99;
+    int ee;
+
+    if (!out)
+        BAIL_OUT("cannot write %s", rnx_path);
+    fprintf(out, "%-60s%s\n", "     3.04           OBSERVATION DATA    G",
+        "RINEX VERSION / TYPE");
+    fprintf(out, "%-60s%s\n", "G    4 C1C L1C S1C C2W", "SYS / # / OBS TYPES");
+    fprintf(out, "%-60s%s\n", "", "END OF HEADER");
+    for (ee = 0; ee < n_epochs; ++ee)
+    {
+        double jump = ee % 1500 == 700 ? 9e8 : 0;
+        fprintf(out, "> 2020 07 07 %02d %02d %10.7f  0  1\nG01",
+            ee / 3600, ee / 60 % 60, (double)(ee % 60));
+        field(out, 2.1e7 + 300.0 * ee + 0.02 * ee * ee + 0.3 * noise(&rng), 1, ' ');
+        field(out, 1e8 + 1000.0 * noise(&rng) + jump, 1, '7');
+        field(out, 45.25, ee < 5000 || ee >= 5100, ' ');
+        field(out, ee % 1000 == 1 ? 999999999.999 : ee % 1000 == 2
+            ? -999999999.999 : 0.004 * noise(&rng), 1, ' ');
+        fputc('\n', out);
+    }
+    fclose(out);
+
+    err = rinex_load_file(rnx_path, &text);
+    if (err)
+        BAIL_OUT("long synthetic RINEX did not load: %s", err);
+    ok(convert("--chunk-digest=0 --file-digest=0", raw_path) == 0,
+        "convert %d epochs to SOC3", n_epochs);
+    check_loads(&text, "long SOC3");
+    fuzz_chunks("SOC3", 8, 500);
+    free_rinex_data(&text);
+}
+
+/* Checks that loading a satellite's columns with one call, in either order,
+ * gives the same as opening them one at a time with a new reader for each. */
+static void check_batch(const char *what)
+{
+    struct srnx_reader *srnx = NULL;
+    struct srnx_satellite_name *names = NULL;
+    uint64_t n_names = 0, ii;
+    int n_columns = 0, bad = 0, jj, order;
+
+    if (srnx_open(&srnx, raw_path, 0)
+        || srnx_get_satellites(srnx, &names, &n_names))
+        BAIL_OUT("cannot open %s", raw_path);
+    for (ii = 0; ii < n_names; ++ii)
+    {
+        struct srnx_load_slot single[32];
+        int idx[32], count = 0;
+
+        memset(single, 0, sizeof single);
+        for (jj = 0; jj < 32; ++jj)
+        {
+            struct srnx_reader *fresh = NULL;
+            if (srnx_open(&fresh, raw_path, 0))
+                BAIL_OUT("cannot open %s again", raw_path);
+            if (!srnx_get_obs_by_index(fresh, names[ii], 1, &jj, &single[count]))
+                idx[count++] = jj;
+            srnx_close(fresh);
+        }
+        for (order = 0; order < 2; ++order)
+        {
+            struct srnx_reader *fresh = NULL;
+            struct srnx_load_slot batch[32];
+            int from[32];
+
+            memset(batch, 0, sizeof batch);
+            for (jj = 0; jj < count; ++jj)
+                from[jj] = idx[order ? count - 1 - jj : jj];
+            if (srnx_open(&fresh, raw_path, 0))
+                BAIL_OUT("cannot open %s again", raw_path);
+            if (srnx_get_obs_by_index(fresh, names[ii], count, from, batch))
+            {
+                diag("%s", srnx_error(fresh));
+                bad++;
+            }
+            else for (jj = 0; jj < count; ++jj)
+            {
+                const struct srnx_load_slot *want = &single[order ? count - 1 - jj : jj];
+                size_t len = (size_t)want->n_values;
+                n_columns++;
+                bad += batch[jj].n_values != want->n_values
+                    || memcmp(batch[jj].obs, want->obs, len * sizeof *want->obs)
+                    || memcmp(batch[jj].lli, want->lli, len)
+                    || memcmp(batch[jj].ssi, want->ssi, len);
+                free(batch[jj].obs);
+                free(batch[jj].lli);
+                free(batch[jj].ssi);
+            }
+            srnx_close(fresh);
+        }
+        for (jj = 0; jj < count; ++jj)
+        {
+            free(single[jj].obs);
+            free(single[jj].lli);
+            free(single[jj].ssi);
+        }
+    }
+    free(names);
+    srnx_close(srnx);
+    ok(n_columns > 0 && bad == 0, "%s: %d columns loaded together match", what,
+        n_columns);
+}
+
 /* Checks that the tables for SOC3 tokens are complete, and that
  * every state can follow each token. */
 static void check_tables(void)
@@ -473,46 +768,6 @@ static void check_tables(void)
     ok(bad_states == 0, "token tables reach every state from every token");
 }
 
-/* Mutates SOC2 payload bytes; loading must fail or succeed, never crash. */
-static void fuzz_soc2(int iterations)
-{
-    struct chunk_info chunks[64];
-    unsigned char *orig, *buf;
-    unsigned rng = 12345;
-    size_t len;
-    int n, ii, failures = 0;
-
-    orig = read_file(raw_path, &len);
-    buf = malloc(len);
-    if (!orig || !buf)
-        BAIL_OUT("cannot read %s", raw_path);
-    n = list_chunks(orig, len, "SOC2", chunks, 64);
-    for (ii = 0; ii < iterations; ++ii)
-    {
-        const struct chunk_info *ch;
-        struct rinex_data data;
-        int flips, jj;
-
-        memcpy(buf, orig, len);
-        rng = rng * 1103515245u + 12345u;
-        ch = &chunks[(rng >> 8) % (unsigned)n];
-        flips = 1 + (int)((rng >> 4) % 3u);
-        for (jj = 0; jj < flips; ++jj)
-        {
-            rng = rng * 1103515245u + 12345u;
-            buf[ch->payload + 8 + (rng >> 8) % (ch->length - 8)] ^=
-                (unsigned char)(1u << ((rng >> 3) & 7));
-        }
-        write_file(bad_path, buf, len);
-        if (srnx_load(bad_path, &data))
-            failures++;
-        free_rinex_data(&data);
-    }
-    ok(1, "survived %d SOC2 mutations (%d rejected)", iterations, failures);
-    free(orig);
-    free(buf);
-}
-
 /* Checks that \a raw_path loads like \a text after its SDIR offset is
  * removed, so that the reader has to search for each satellite. */
 static void check_without_sdir(const struct rinex_data *text, const char *what)
@@ -534,6 +789,54 @@ static void check_without_sdir(const struct rinex_data *text, const char *what)
     free(buf);
 }
 
+/* Mutates payload bytes of \a fourcc chunks after the first \a skip,
+ * half of the time near the start; loading must fail or succeed, never
+ * crash. */
+static void fuzz_chunks(const char *fourcc, size_t skip, int iterations)
+{
+    struct chunk_info chunks[64];
+    unsigned char *orig, *buf;
+    unsigned rng = 12345;
+    size_t len;
+    int n, ii, failures = 0;
+
+    orig = read_file(raw_path, &len);
+    buf = malloc(len);
+    if (!orig || !buf)
+        BAIL_OUT("cannot read %s", raw_path);
+    n = list_chunks(orig, len, fourcc, chunks, 64);
+    if (n <= 0)
+        BAIL_OUT("no %s chunks", fourcc);
+    for (ii = 0; ii < iterations; ++ii)
+    {
+        const struct chunk_info *ch;
+        struct rinex_data data;
+        int flips, jj;
+
+        memcpy(buf, orig, len);
+        rng = rng * 1103515245u + 12345u;
+        ch = &chunks[(rng >> 8) % (unsigned)n];
+        flips = 1 + (int)((rng >> 4) % 3u);
+        for (jj = 0; jj < flips; ++jj)
+        {
+            size_t range = ch->length - skip;
+
+            if ((ii & 1) && range > 64)
+                range = 64;
+            rng = rng * 1103515245u + 12345u;
+            buf[ch->payload + skip + (rng >> 8) % range] ^=
+                (unsigned char)(1u << ((rng >> 3) & 7));
+        }
+        write_file(bad_path, buf, len);
+        if (srnx_load(bad_path, &data))
+            failures++;
+        free_rinex_data(&data);
+    }
+    ok(1, "survived %d %s mutations (%d rejected)", iterations, fourcc, failures);
+    free(orig);
+    free(buf);
+}
+
 int main(void)
 {
     struct rinex_data text, soc2, socd;
@@ -547,9 +850,9 @@ int main(void)
     if (err)
         BAIL_OUT("synthetic RINEX did not load");
 
-    ok(convert("", soc2_path) == 0, "convert to SOC2");
+    ok(convert("--soc2", soc2_path) == 0, "convert to SOC2 with --soc2");
     ok(convert("--socd", socd_path) == 0, "convert to SOCD with --socd");
-    ok(convert("--chunk-digest=0 --file-digest=0", raw_path) == 0,
+    ok(convert("--soc2 --chunk-digest=0 --file-digest=0", raw_path) == 0,
         "convert to SOC2 without digests");
 
     res = srnx_load(soc2_path, &soc2);
@@ -577,9 +880,11 @@ int main(void)
     check_modes();
     check_versions();
     check_without_sdir(&text, "SATE");
-    fuzz_soc2(3000);
+    fuzz_chunks("SOC2", 8, 3000);
     check_rational_value();
     check_tables();
+    check_soc3();
+    check_long();
 
     free_rinex_data(&text);
     remove(rnx_path);

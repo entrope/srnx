@@ -198,15 +198,18 @@ still reads them, and presents those records as ordinary epochs, except
 that the column-by-column `srnx.h` functions leave them in EVTF.  When
 `rnx2srnx` re-encodes such a file, they become ordinary epochs.
 
-By default, observation columns are written as revision 1.1 `SOC2`
-chunks: each signal is predicted from another signal of
-the same satellite (a carrier phase, or for pseudoranges and Doppler
-perhaps an earlier one of the same type) when that is smaller,
-signal-strength indicators may be predicted from a signal-strength
-observation, and values use split Golomb-Rice blocks.  Referenced chunks
-are written before the chunks that use them.  `--socd` writes revision
-1.0 `SOCD` chunks instead, for readers that do not support revision 1.1, and
-`--soc2` asks for the default.
+By default, the output is SRNX 2.0, with observation columns in `SOC3`
+chunks.  Each signal is predicted from another signal of the same satellite
+(a carrier phase, or for pseudoranges and Doppler perhaps an earlier one of
+the same type), when that is smaller.  Signal-strength indicators may be
+predicted from a signal-strength observation.  The remaining values are
+delta-coded, perhaps filtered, and then table-coded.  Referenced chunks are
+written before the chunks that use them.
+
+For readers that do not support version 2.0, `--soc2` writes the `SOC2`
+chunks of revision 1.1, which use split Golomb-Rice blocks instead of tables
+and have no filters or fractional scales.  `--socd` writes the
+`SOCD` chunks of revision 1.0.
 
 Version 2.0 stores epochs in an `EPO2` chunk, and 1.x stores them in `EPOC`.
 Files with picoseconds (from RINEX 4.02) or flag-1 epochs need `EPO2`, so
@@ -222,8 +225,8 @@ file already exists.
 
 SRNX input (plain, compressed or on stdin) is re-encoded to a new file,
 which must be named explicitly for an `input.srnx`, if it is older than
-the version being written, or has flag-1 epochs in EVTF that can become
-ordinary epochs.
+the version being written, has flag-1 epochs in EVTF that can become
+ordinary epochs, or has `SOC2` or `SOCD` chunks that can become `SOC3`.
 If the input is otherwise already that version or newer, including versions
 this library cannot decode, nothing is written and `rnx2srnx` exits with
 status 2, so bulk conversions can treat it as done rather than failed.
@@ -314,6 +317,9 @@ may be one.  `-tool-args` passes options such as `--recompress` (to
 re-encode current files with different compression options) or
 `--check` through to `rnx2srnx`; `-v` lists every file.  It ends with a
 summary line and exits non-zero if any file failed.
+
+By default, this converts files to SRNX 2.0, which readers made for version
+1.x cannot read.  `-tool-args --soc2` keeps to version 1.1 where possible.
 
 ```bash
 srnx_upgrade -tool +release/rnx2srnx -tool-args --check corpus_1hz/ corpus_30s/

@@ -28,6 +28,7 @@
  * rnx_priv.h; rnx2srnx_search uses a runtime tuple bounded by --max-block).
  */
 
+#include "bin/tans_plan.h"
 #include "rinex/digest.h"
 #include "rinex/rinex_load.h"
 #include "rinex/rnx_priv.h"
@@ -839,6 +840,9 @@ static int rice_select_order(const int64_t *delta_matrix, int count,
 #define SOC2_ABSENT INT64_MIN        /* no observation at this satellite epoch */
 #define SOC2_UNPRED (INT64_MIN + 1)  /* observation in an unpredicted-values block */
 
+/* Finest C/N0 step that soc3_find_scale() looks for. */
+#define SOC3_MAX_STEPS_PER_DB 400
+
 /* Doppler predictor max_span, in seconds (scaled to ticks when used). */
 #define SOC2_DOPPLER_MAX_SPAN 300
 
@@ -1460,11 +1464,13 @@ static int open_srnx_input(const char input_name[],
  * whatever its version.  Parameters are as for open_srnx_input(), except
  * that this reads the rest of \a input if it needs to.
  *
+ * \param[out] old_columns If not NULL, set to nonzero if observations are in
+ *   chunks older than SOC3.
  * \returns Nonzero if so.  Problems with the file count as "no": loading it
  *   will report them.
  */
 static int has_old_restarts(const char input_name[],
-    struct rinex_stream *input, int decompressed)
+    struct rinex_stream *input, int decompressed, int *old_columns)
 {
     struct srnx_reader *srnx = NULL;
     const char *header, *text = NULL;
@@ -1493,6 +1499,8 @@ static int has_old_restarts(const char input_name[],
         while (!found
             && !srnx_next_special_event(srnx, &text, &text_len, &index))
             found = rnx_event_is_restart(text, text_len, version);
+        if (old_columns)
+            *old_columns = srnx_has_old_columns(srnx);
     }
     srnx_close(srnx);
     return found;
@@ -1567,11 +1575,15 @@ static void close_input(struct input_file *in)
         in->stream->destroy(in->stream);
 }
 
-/** Checks whether \a in is SRNX with flag-1 epochs in EVTF. */
-static int input_has_old_restarts(struct input_file *in)
+/** Checks whether \a in is SRNX with flag-1 epochs in EVTF.
+ * \a old_columns is as for has_old_restarts(). */
+static int input_has_old_restarts(struct input_file *in, int *old_columns)
 {
+    if (old_columns)
+        *old_columns = 0;
     return in->is_srnx && in->major <= SRNX_MAX_MAJOR
-        && has_old_restarts(in->name, in->input, in->decomp != NULL);
+        && has_old_restarts(in->name, in->input, in->decomp != NULL,
+            old_columns);
 }
 
 /** Loads \a in, and decides how to store its flag-1 epochs.
@@ -1613,12 +1625,14 @@ static const char *load_epochs(struct input_file *in, int old_restarts,
 /* Output filename for cleanup on fatal error. */
 static const char *g_output_name;
 
-/* Which chunks to write observations in. */
+/* Which chunks to write observations in.  SOC3 needs SRNX 2.0, so files that
+ * have to be version 1.x get SOC2 instead. */
 static enum
 {
+    FORMAT_SOC3,
     FORMAT_SOC2, /* --soc2 */
     FORMAT_SOCD  /* --socd */
-} g_format = FORMAT_SOC2;
+} g_format = FORMAT_SOC3;
 
 /* Nonzero (--recompress) to re-encode SRNX input even if it is already
  * the version that would be written. */
@@ -1904,6 +1918,7 @@ struct rnx2srnx_scratch
     uint32_t *rice_q;        /**< (RNX_RICE_MAX_R + 1) * (cap + 1) : SOC2 prefix sums of q+1 per Rice parameter */
     uint64_t *usum;          /**< cap + 1 : SOC2 prefix sums of capped zigzag values */
     int64_t *seq;            /**< 2 * cap : SOC2 candidate value sequences */
+    int64_t *filtered;       /**< 2 * cap : SOC2 filtered deltas */
 };
 
 static void scratch_init(struct rnx2srnx_scratch *s)
@@ -1925,6 +1940,7 @@ static void scratch_free(struct rnx2srnx_scratch *s)
     free(s->rice_q);
     free(s->usum);
     free(s->seq);
+    free(s->filtered);
     memset(s, 0, sizeof *s);
 }
 
@@ -1959,6 +1975,8 @@ static void scratch_reserve(struct rnx2srnx_scratch *s, size_t need)
         (size_t)(RNX_RICE_MAX_R + 1) * (cap + 1) * sizeof *s->rice_q);
     s->usum           = xrealloc(s->usum,       (cap + 1) * sizeof *s->usum);
     s->seq            = xrealloc(s->seq,          2 * cap * sizeof *s->seq);
+    if (g_format == FORMAT_SOC3)
+        s->filtered   = xrealloc(s->filtered,     2 * cap * sizeof *s->filtered);
     s->cap = cap;
 }
 
@@ -2564,15 +2582,16 @@ static void rice_order_accept(void *ctx)
 
 /** Select the delta order for the split-Rice coding of the \a count values
  * whose delta matrix is \a delta_matrix, per --order-search;
- * \a *out_choices receives the chosen order's block choices. */
+ * \a *out_choices receives the chosen order's block choices, and \a *out_cost
+ * their size. */
 static int select_delta_order_rice(struct rnx2srnx_scratch *scratch,
-    const int64_t *delta_matrix, int count, struct block_choice **out_choices)
+    const int64_t *delta_matrix, int count, struct block_choice **out_choices,
+    int64_t *out_cost)
 {
     struct rice_order_ctx oc = { scratch, delta_matrix, count,
         scratch->choices_a, scratch->choices_b };
-    int64_t cost;
     int order = rice_select_order(delta_matrix, count, rice_order_eval,
-        rice_order_accept, &oc, &cost);
+        rice_order_accept, &oc, out_cost);
 
     *out_choices = oc.best;
     return order;
@@ -2660,6 +2679,254 @@ static void emit_rice_blocks(struct wbuf *packed, const int64_t *ord_vals,
     }
 }
 
+/* Shortest sequence worth a filter. */
+#define SOC3_FILTER_MIN_COUNT 32
+
+/** Bit length of \a val in ZigZag form. */
+static int zigzag_bits(int64_t val)
+{
+    uint64_t uu = ((uint64_t)val << 1) ^ (uint64_t)(val >> 63);
+    return uu ? 64 - __builtin_clzll(uu) : 0;
+}
+
+/** Determinant of the matrix with rows \a aa, \a bb and \a cc. */
+static __int128 det3(const int64_t aa[3], const int64_t bb[3], const int64_t cc[3])
+{
+    return aa[0] * ((__int128)bb[1] * cc[2] - (__int128)bb[2] * cc[1])
+        - aa[1] * ((__int128)bb[0] * cc[2] - (__int128)bb[2] * cc[0])
+        + aa[2] * ((__int128)bb[0] * cc[1] - (__int128)bb[1] * cc[0]);
+}
+
+/** Fits \a filter to the \a count values of \a vals[] by least squares.
+ * This uses only integers so that every build writes the same file.
+ * Returns zero if there is no useful filter. */
+static int soc3_fit_filter(struct rnx_filter *filter, const int64_t *vals, int count)
+{
+    int hist[65] = { 0 }, ii, jj, below, shift;
+    int64_t sum[4] = { 0 }, past[3] = { 0 }, row[3][3], rhs[3], limit;
+    __int128 det;
+
+    memset(filter, 0, sizeof *filter);
+
+    /* Ignore values that are much larger than the median, such as those
+     * from cycle slips. */
+    for (ii = 0; ii < count; ++ii)
+        hist[zigzag_bits(vals[ii])]++;
+    for (ii = 0, below = hist[0]; below <= count / 2; )
+        below += hist[++ii];
+    filter->bits = ii + 4 < RNX_FILTER_MAX_BITS ? ii + 4 : RNX_FILTER_MAX_BITS;
+    limit = (int64_t)1 << filter->bits;
+
+    /* Autocorrelations, scaled so that det3() cannot overflow. */
+    shift = filter->bits > 16 ? filter->bits - 16 : 0;
+    for (ii = 0; ii < count; ++ii)
+    {
+        int64_t val = vals[ii] < limit && vals[ii] > -limit ? vals[ii] >> shift : 0;
+        sum[0] += val * val;
+        sum[1] += val * past[0];
+        sum[2] += val * past[1];
+        sum[3] += val * past[2];
+        past[2] = past[1];
+        past[1] = past[0];
+        past[0] = val;
+    }
+    for (shift = 0; sum[0] >> shift >= (int64_t)1 << 36; )
+        shift++;
+    for (ii = 0; ii < 4; ++ii)
+        sum[ii] >>= shift;
+    sum[0] += (sum[0] >> 20) + 1;
+
+    /* Solve the normal equations by Cramer's rule. */
+    for (ii = 0; ii < 3; ++ii)
+    {
+        rhs[ii] = sum[ii + 1];
+        for (jj = 0; jj < 3; ++jj)
+            row[ii][jj] = sum[abs(ii - jj)];
+    }
+    det = det3(row[0], row[1], row[2]);
+    if (det <= 0)
+        return 0;
+    for (ii = 0; ii < 3; ++ii)
+    {
+        /* The matrix is symmetric, so its rows serve as its columns. */
+        __int128 num = 64 * det3(ii == 0 ? rhs : row[0], ii == 1 ? rhs : row[1],
+            ii == 2 ? rhs : row[2]);
+        __int128 mag = ((num < 0 ? -num : num) + det / 2) / det;
+        if (mag > RNX_FILTER_MAX_WEIGHT)
+            return 0;
+        filter->weight[ii] = num < 0 ? -(int64_t)mag : (int64_t)mag;
+    }
+    return filter->weight[0] || filter->weight[1] || filter->weight[2];
+}
+
+/** Looks for a filter that shrinks the \a count values whose delta matrix is
+ * in \a scratch.  \a cost is their size with delta order \a *p_order and no
+ * filter.  Considers that order and those next to it, and codes only the one
+ * with the smallest estimate.
+ * If one is smaller, returns nonzero and updates \a *p_order, \a filter and
+ * \a *p_vals (filtered deltas). */
+static int soc3_try_filter(struct rnx2srnx_scratch *scratch, int count,
+    int64_t cost, int *p_order, struct rnx_filter *filter,
+    const int64_t **p_vals)
+{
+    struct rice_scratch rs = enc_rice_scratch(scratch);
+    int64_t *cand = scratch->filtered, *best = cand + scratch->cap, *tmp;
+    uint64_t best_bits = 0, bits;
+    int64_t new_cost;
+    int ord, best_order = -1, ii;
+
+    if (count < SOC3_FILTER_MIN_COUNT)
+        return 0;
+
+    for (ii = 0; ii < count; ++ii)
+        best_bits += zigzag_bits((*p_vals)[ii]);
+    for (ord = *p_order > 0 ? *p_order - 1 : 0; ord <= *p_order + 1 && ord <= 7; ++ord)
+    {
+        const int64_t *vals = scratch->delta_matrix + (size_t)ord * count;
+        struct rnx_filter fit;
+
+        if (!soc3_fit_filter(&fit, vals, count))
+            continue;
+        for (ii = 0, bits = 0; ii < count; ++ii)
+        {
+            cand[ii] = (int64_t)((uint64_t)vals[ii]
+                - (uint64_t)rnx_filter_predict(&fit));
+            rnx_filter_update(&fit, vals[ii]);
+            bits += zigzag_bits(cand[ii]);
+        }
+        if (bits < best_bits)
+        {
+            best_bits = bits;
+            best_order = ord;
+            *filter = fit;
+            tmp = best;
+            best = cand;
+            cand = tmp;
+        }
+    }
+    if (best_order < 0)
+        return 0;
+
+    new_cost = rice_dp(&rs, best, count, rnx_rice_block_sizes,
+        RNX_N_BLOCK_SIZES, scratch->choices_a) + uleb128_len(filter->bits);
+    for (ii = 0; ii < 3; ++ii)
+        new_cost += sleb128_len(filter->weight[ii]);
+    if (new_cost >= cost)
+        return 0;
+    *p_order = best_order;
+    *p_vals = best;
+    return 1;
+}
+
+/* ---- SOC3 tokens ----
+ *
+ * See RNX_TANS_LOG and so on in rnx_priv.h.
+ */
+
+/** Appends to \a out the \a count values \a vals[], which are last-level
+ * deltas (or, with a filter, its residuals), as blocks and then tokens. */
+static void encode_tans(struct wbuf *out, const int64_t *vals, int count)
+{
+    /* For each table and token, the state that leads to each state. */
+    static uint16_t (*states)[RNX_TANS_TOKENS][RNX_TANS_SIZE];
+    static int32_t costs[RNX_TANS_TOKENS * RNX_TANS_TABLES];
+    const uint32_t (*tables)[RNX_TANS_SIZE] = rnx_tans_tables();
+    struct tans_choice *choices = xrealloc(NULL,
+        ((size_t)count / TANS_GRID + 1) * sizeof *choices);
+    uint64_t *uu = xrealloc(NULL, ((size_t)count + 1) * sizeof *uu);
+    uint32_t *bits = xrealloc(NULL, ((size_t)count + 1) * sizeof *bits);
+    unsigned char *tokens = xrealloc(NULL, (size_t)count + 1);
+    unsigned char *table = xrealloc(NULL, (size_t)count + 1);
+    const int lanes = RNX_TANS_LANES((uint64_t)count);
+    uint32_t state[4] = { 0 };
+    struct wbuf blocks;
+    uint64_t acc = 0;
+    int ii, jj, len, n_bits = 0;
+
+    if (!states)
+    {
+        states = xrealloc(NULL, RNX_TANS_TABLES * sizeof *states);
+        tans_costs(costs, rnx_tans_freq, RNX_TANS_TABLES);
+        for (ii = 0; ii < RNX_TANS_TABLES; ++ii)
+        {
+            for (jj = 0; jj < RNX_TANS_SIZE; ++jj)
+            {
+                uint32_t ee = tables[ii][jj], raw;
+                int token = tans_token(RNX_TANS_BASE(ee), &raw), kk;
+                for (kk = 0; kk < 1 << RNX_TANS_BITS(ee); ++kk)
+                    states[ii][token][RNX_TANS_NEXT(ee) + kk] = (uint16_t)jj;
+            }
+        }
+    }
+
+    for (ii = 0; ii < count; ++ii)
+        uu[ii] = ((uint64_t)vals[ii] << 1) ^ (uint64_t)(vals[ii] >> 63);
+    if (count > 0 && tans_plan(uu, count, costs, RNX_TANS_TABLES, choices) < 0)
+        fail_and_exit("Out of memory");
+
+    /* Block headers, low bits and escapes. */
+    wbuf_init(&blocks);
+    for (ii = 0; ii < count; ii += len)
+    {
+        struct tans_choice cc = choices[ii / TANS_GRID];
+        int64_t rem[RNX_MAX_RICE_BLOCK];
+        uint64_t mask = ((uint64_t)1 << cc.shift) - 1;
+
+        len = tans_block_len(cc.size, count - ii);
+        wbuf_byte(&blocks, (unsigned char)(cc.size << 5 | cc.shift));
+        wbuf_byte(&blocks, cc.table);
+        if (cc.shift)
+        {
+            for (jj = 0; jj < len; ++jj)
+                rem[jj] = (int64_t)(uu[ii + jj] & mask);
+            for (; jj % 8; ++jj)
+                rem[jj] = 0;
+            write_transposed_block(&blocks, rem, jj, cc.shift);
+        }
+        for (jj = 0; jj < len; ++jj)
+        {
+            uint64_t vv = uu[ii + jj] >> cc.shift;
+            tokens[ii + jj] = (unsigned char)tans_token(vv, &bits[ii + jj]);
+            table[ii + jj] = cc.table;
+            if (tokens[ii + jj] == RNX_TANS_ESCAPE)
+                wbuf_uleb128(&blocks, vv - RNX_TANS_ESCAPED);
+        }
+    }
+    wbuf_uleb128(out, blocks.used);
+    wbuf_append(out, blocks.data, blocks.used);
+    wbuf_free(&blocks);
+
+    /* Find the states from the last to the first, and what to add to each
+     * to get the next one.  Pack this with the raw bits: raw bits first,
+     * and the length of both in the high byte. */
+    for (ii = count - 1; ii >= 0; --ii)
+    {
+        uint32_t *st = &state[ii & (lanes - 1)], ee;
+        uint32_t from = states[table[ii]][tokens[ii]][*st];
+        ee = tables[table[ii]][from];
+        bits[ii] |= (*st - RNX_TANS_NEXT(ee)) << RNX_TANS_RAW(ee)
+            | RNX_TANS_TOTAL(ee) << 24;
+        *st = from;
+    }
+
+    for (ii = -lanes; ii < count; ++ii)
+    {
+        uint32_t add = ii < 0 ? state[ii + lanes] | (uint32_t)RNX_TANS_LOG << 24 : bits[ii];
+        acc |= (uint64_t)(add & 0xFFFFFF) << n_bits;
+        n_bits += (int)(add >> 24);
+        for (; n_bits >= 8; n_bits -= 8, acc >>= 8)
+            wbuf_byte(out, (unsigned char)acc);
+    }
+    if (n_bits > 0)
+        wbuf_byte(out, (unsigned char)acc);
+
+    free(choices);
+    free(uu);
+    free(bits);
+    free(tokens);
+    free(table);
+}
+
 /** Encode SOC2 packed observation data for \a seq[] (scaled residuals or
  * SOC2_ABSENT / SOC2_UNPRED markers; \a obs[] supplies unpredicted
  * values) into \a out, with its ULEB128 length prefix.  SOC2_UNPRED is a
@@ -2673,6 +2940,7 @@ static void encode_soc2_packed(struct wbuf *out, struct rnx2srnx_scratch *scratc
     struct block_choice *cached_choices = NULL;
     const int64_t *ord_vals = NULL;
     int64_t *coded = scratch->present_scaled;
+    int64_t cost;
     int ii, pi, n_coded = 0, order = 0;
 
     for (ii = 0; ii < count; ++ii)
@@ -2682,18 +2950,14 @@ static void encode_soc2_packed(struct wbuf *out, struct rnx2srnx_scratch *scratc
     {
         compute_delta_matrix(scratch->delta_matrix, coded, n_coded);
         order = select_delta_order_rice(scratch, scratch->delta_matrix,
-            n_coded, &cached_choices);
+            n_coded, &cached_choices, &cost);
         ord_vals = scratch->delta_matrix + (size_t)order * n_coded;
     }
 
     wbuf_init(&packed);
+    wbuf_uleb128(&packed, order | (scale > 1 ? 8 : 0));
     if (scale > 1)
-    {
-        wbuf_uleb128(&packed, order + 8);
         wbuf_uleb128(&packed, scale);
-    }
-    else
-        wbuf_uleb128(&packed, order);
     for (ii = 0; ii < order; ++ii)
         wbuf_sleb128(&packed, 0);
 
@@ -2734,6 +2998,83 @@ static void encode_soc2_packed(struct wbuf *out, struct rnx2srnx_scratch *scratc
     wbuf_free(&packed);
 }
 
+/** Encode SOC3 packed values for \a seq[] (residuals or SOC2_ABSENT /
+ * SOC2_UNPRED markers) into \a out.  \a obs[] supplies unpredicted values,
+ * already reduced to \a scale, if \a predicted says there is a predictor.
+ * If not, SOC2_UNPRED is a value like any other. */
+static void encode_soc3_packed(struct wbuf *out, struct rnx2srnx_scratch *scratch,
+    const int64_t *seq, const int64_t *obs, int count,
+    const struct rnx_rational *scale, int predicted)
+{
+    struct wbuf gaps, unpred;
+    struct block_choice *choices;
+    const int64_t *vals = NULL;
+    struct rnx_filter filter;
+    int64_t *coded = scratch->present_scaled, cost, last = 0;
+    int ii, jj, n_coded = 0, n_gaps = 0, n_unpred = 0, gap_end = 0;
+    int order = 0, filtered = 0, scaled = scale->num != 1 || scale->den != 1;
+
+    wbuf_init(&gaps);
+    wbuf_init(&unpred);
+    for (ii = 0; ii < count; ii = jj)
+    {
+        jj = ii + 1;
+        if (seq[ii] == SOC2_ABSENT)
+        {
+            while (jj < count && seq[jj] == SOC2_ABSENT)
+                jj++;
+            wbuf_uleb128(&gaps, (uint64_t)(ii - gap_end));
+            wbuf_uleb128(&gaps, (uint64_t)(jj - ii - 1));
+            gap_end = jj;
+            n_gaps++;
+        }
+        else if (predicted && seq[ii] == SOC2_UNPRED)
+        {
+            wbuf_sleb128(&unpred, (int64_t)((uint64_t)obs[ii] - (uint64_t)last));
+            last = obs[ii];
+            n_unpred++;
+        }
+        else
+            coded[n_coded++] = seq[ii];
+    }
+
+    if (n_coded > 0)
+    {
+        compute_delta_matrix(scratch->delta_matrix, coded, n_coded);
+        order = select_delta_order_rice(scratch, scratch->delta_matrix,
+            n_coded, &choices, &cost);
+        vals = scratch->delta_matrix + (size_t)order * n_coded;
+        filtered = soc3_try_filter(scratch, n_coded, cost, &order, &filter,
+            &vals);
+    }
+
+    wbuf_uleb128(out, (uint64_t)(order | (scaled ? SOC3_SCHEMA_SCALE : 0)
+        | (filtered ? SOC3_SCHEMA_FILTER : 0)));
+    if (scaled)
+    {
+        wbuf_uleb128(out, (uint64_t)scale->num);
+        wbuf_uleb128(out, (uint64_t)scale->den << 1 | scale->even);
+    }
+    if (filtered)
+    {
+        for (ii = 0; ii < 3; ++ii)
+            wbuf_sleb128(out, filter.weight[ii]);
+        wbuf_uleb128(out, (uint64_t)filter.bits);
+    }
+    wbuf_uleb128(out, (uint64_t)n_gaps);
+    if (gaps.used)
+        wbuf_append(out, gaps.data, gaps.used);
+    if (predicted)
+    {
+        wbuf_uleb128(out, (uint64_t)n_unpred);
+        if (unpred.used)
+            wbuf_append(out, unpred.data, unpred.used);
+    }
+    encode_tans(out, vals, n_coded);
+    wbuf_free(&gaps);
+    wbuf_free(&unpred);
+}
+
 /** Write a ULEB128-length-prefixed RLE of \a sym[] over \a n_sym symbols. */
 static void wbuf_rle_symbols(struct wbuf *wb, const unsigned char *sym,
     int count, int n_sym)
@@ -2756,11 +3097,60 @@ static void wbuf_rle_symbols(struct wbuf *wb, const unsigned char *sym,
     wbuf_free(&rle);
 }
 
-/** Write a SOC2 chunk for one (satellite, signal) pair, using the planned
+/** Finds the SOC3 scale \a *rs for the \a count observations in \a obs[].
+ *
+ * That is usually their greatest common divisor.  Some receivers measure
+ * C/N0 in steps of 1/16 or 1/32 dB, for example, which RINEX rounds to
+ * three decimals, leaving no common divisor.  If these are signal strengths
+ * (\a is_snr), this then looks for the coarsest step of 1/n dB, not a
+ * multiple of 0.001 dB, that gives every value exactly.  Most values are not
+ * a multiple of any one wrong step, so each is rejected quickly. */
+static void soc3_find_scale(const int64_t *obs, int count, int is_snr,
+    struct rnx_rational *rs)
+{
+    int per_db, even, kk;
+
+    rs->num = soc2_scale(obs, count);
+    for (kk = 0; kk < count && obs[kk] == INT64_MIN; )
+        ++kk;
+    if (kk == count)
+        is_snr = 0; /* any step gives no values at all */
+    for (per_db = 3; is_snr && rs->num == 1 && per_db <= SOC3_MAX_STEPS_PER_DB;
+        ++per_db)
+    {
+        int64_t div = gcd(1000, per_db);
+
+        if (div == per_db)
+            continue; /* an integer scale is enough */
+        rs->num = 1000 / div;
+        rs->den = per_db / div;
+        /* The tie rule matters only if there can be ties. */
+        for (even = 0; even <= !(rs->den & 1); ++even)
+        {
+            rs->even = even;
+            for (kk = 0; kk < count; ++kk)
+            {
+                if (obs[kk] == INT64_MIN)
+                    continue;
+                if (rnx_rational_value(rs,
+                    rnx_rdiv128((__int128)obs[kk] * rs->den, rs->num)) != obs[kk])
+                    break;
+            }
+            if (kk == count)
+                return;
+        }
+        rs->num = 1;
+    }
+    rs->den = 1;
+    rs->even = 0;
+}
+
+/** Write a SOC2 or SOC3 chunk (as g_format says) for one (satellite,
+ * signal) pair, using the planned
  * predictor and SSI reference only where they make the chunk smaller.
  * Returns the offset (within \a mm) where the chunk starts.
  */
-static size_t write_soc2_chunk(struct mmbuf *mm,
+static size_t write_soc_chunk(struct mmbuf *mm,
     struct rnx2srnx_scratch *scratch,
     const struct rinex_data *data,
     const struct rinex_satellite_data *sv, int sig_idx,
@@ -2777,7 +3167,10 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
     unsigned char *sym;
     size_t offset, ssi_plain, ssi_pred = SIZE_MAX, cost[2];
     int obs_count, ii, jj, bad, n_cand, best, ssi_ref = 0, n_resid, coded[2];
-    int64_t obs_gcd;
+    const int soc3 = g_format == FORMAT_SOC3;
+    const int kind_bits = soc3 ? 3 : 2; /* in the mode value */
+    struct rnx_rational scale;
+    int64_t obs_gcd, *steps = NULL;
 
     if (sv->start[sig_idx] < 0)
         return 0;
@@ -2791,7 +3184,19 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
     memcpy(obs_name, sv->id, 3);
     memcpy(obs_name + 4, p_sys->obs[sig_idx], 3);
 
-    obs_gcd = soc2_scale(obs_arr, obs_count);
+    obs_gcd = 1;
+    if (soc3)
+    {
+        soc3_find_scale(obs_arr, obs_count, obs_name[4] == 'S', &scale);
+        /* Code counts of steps, as if they were the observations. */
+        steps = xrealloc(NULL, (size_t)obs_count * sizeof *steps);
+        for (ii = 0; ii < obs_count; ++ii)
+            steps[ii] = obs_arr[ii] == INT64_MIN ? INT64_MIN
+                : rnx_rdiv128((__int128)obs_arr[ii] * scale.den, scale.num);
+        obs_arr = steps;
+    }
+    else
+        obs_gcd = soc2_scale(obs_arr, obs_count);
 
     /* SSI coding: plain, or against the planned S observation. */
     sym = (unsigned char *)xrealloc(NULL, (size_t)obs_count);
@@ -2806,7 +3211,7 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
     if (plan->s_ref >= 0)
     {
         soc2_ssi_symbols(sym, ssi_arr, data->obs + sv->start[plan->s_ref], obs_count);
-        ssi_pred = (size_t)uleb128_len(((uint64_t)plan->s_ref + 1) << 2)
+        ssi_pred = (size_t)uleb128_len(((uint64_t)plan->s_ref + 1) << kind_bits)
             + rle_symbols_bytes(sym, obs_count, 12);
         if (ssi_pred < ssi_plain)
             ssi_ref = plan->s_ref + 1;
@@ -2820,8 +3225,18 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
     n_cand = plan->pred.kind != SRNX_PRED_NONE ? 2 : 1;
     for (ii = 0; ii < n_cand; ++ii)
     {
+        struct soc2_pred calc = *pred[ii];
+        /* Dividing the prediction by the scale is not a separate step. */
+        coded[ii] = 1;
+        if (soc3 && ii
+            && (__builtin_mul_overflow(calc.num, scale.den, &calc.num)
+                || __builtin_mul_overflow(calc.den, scale.num, &calc.den)))
+        {
+            n_cand = 1;
+            break;
+        }
         n_resid = soc2_build_seq(scratch->seq + (size_t)ii * scratch->cap,
-            obs_arr, obs_count, obs_gcd, pred[ii],
+            obs_arr, obs_count, obs_gcd, &calc,
             ii ? data->obs + sv->start[pred[ii]->ref] : NULL, t7);
         /* The predictor is unusable if a residual looks like a marker. */
         for (jj = 0; ii && jj < obs_count; ++jj)
@@ -2831,7 +3246,6 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
             n_cand = 1;
             break;
         }
-        coded[ii] = 1;
     }
     if (n_cand == 2 && g_pred_margin >= 0)
     {
@@ -2851,9 +3265,14 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
         wbuf_init(&packed[ii]);
         if (!coded[ii])
             continue;
-        encode_soc2_packed(&packed[ii], scratch,
-            scratch->seq + (size_t)ii * scratch->cap, obs_arr, obs_count,
-            obs_gcd, ii);
+        if (soc3)
+            encode_soc3_packed(&packed[ii], scratch,
+                scratch->seq + (size_t)ii * scratch->cap, obs_arr, obs_count,
+                &scale, ii);
+        else
+            encode_soc2_packed(&packed[ii], scratch,
+                scratch->seq + (size_t)ii * scratch->cap, obs_arr, obs_count,
+                obs_gcd, ii);
         cost[ii] = soc2_pred_bytes(pred[ii]) + packed[ii].used;
         if (best < 0 || cost[ii] < cost[best])
             best = ii;
@@ -2863,7 +3282,8 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
     wbuf_append(&payload, obs_name, 8);
     wbuf_uleb128(&payload, obs_count - 1);
     rle_encode_indicators(&payload, lli_arr, obs_count, filename, "LLI", obs_name);
-    wbuf_uleb128(&payload, (uint64_t)ssi_ref << 2 | (uint64_t)pred[best]->kind);
+    wbuf_uleb128(&payload, (uint64_t)ssi_ref << kind_bits
+        | (uint64_t)pred[best]->kind);
     if (ssi_ref)
         wbuf_rle_symbols(&payload, sym, obs_count, 12);
     else
@@ -2885,11 +3305,12 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
     wbuf_append(&payload, packed[best].data, packed[best].used);
 
     offset = mm->used;
-    write_chunk(mm, "SOC2", payload.data, payload.used);
+    write_chunk(mm, soc3 ? "SOC3" : "SOC2", payload.data, payload.used);
     wbuf_free(&payload);
     for (ii = 0; ii < n_cand; ++ii)
         wbuf_free(&packed[ii]);
     free(sym);
+    free(steps);
     return offset;
 }
 
@@ -3225,8 +3646,10 @@ static int has_columns(const struct rinex_data *data)
  * going by its version alone (but see has_old_restarts()).
  * Version 1.2 is how files with EPO2 were marked before that became
  * version 2.0, so it is always older than what this program writes.
- * Version 1.0 without observations is current for SOC2 too, which
+ * Version 2.0 may still have SOC2 or SOCD chunks, which
  * load_input() checks for.
+ * Version 1.0 without observations is current for SOC2 too, which
+ * load_input() also checks for.
  *
  * \returns Non-zero if the input is already at least the version this run
  *   would write and --recompress was not given.
@@ -3236,7 +3659,7 @@ static int srnx_already_current(int major, int minor)
     int out_minor = g_format == FORMAT_SOCD ? 0 : 1;
 
     if (g_recompress || major < 1 || (major == 1
-        && (minor < out_minor || minor == 2)))
+        && (g_format == FORMAT_SOC3 || minor < out_minor || minor == 2)))
         return 0;
     return 1;
 }
@@ -3263,7 +3686,7 @@ static int load_input(const char input_name[], struct rinex_data *data)
 {
     struct input_file in;
     const char *err;
-    int current, old_restarts, keep_events, status = 0;
+    int current, old_restarts, old_columns, keep_events, status = 0;
 
     err = open_input(&in, input_name);
     if (!in.stream)
@@ -3274,8 +3697,8 @@ static int load_input(const char input_name[], struct rinex_data *data)
     if (err)
         goto out;
     current = in.is_srnx && srnx_already_current(in.major, in.minor);
-    old_restarts = input_has_old_restarts(&in);
-    if (old_restarts)
+    old_restarts = input_has_old_restarts(&in, &old_columns);
+    if (old_restarts || (old_columns && g_format == FORMAT_SOC3))
         current = 0;
     if (current && in.major > SRNX_MAX_MAJOR)
     {
@@ -3296,6 +3719,8 @@ static int load_input(const char input_name[], struct rinex_data *data)
     if (!rnx_epoch_ps_span_ok(data->epoch, (size_t)data->epoch_used))
     {
         /* This must be version 1.x, which the input may be already. */
+        if (g_format == FORMAT_SOC3)
+            g_format = FORMAT_SOC2;
         if (in.is_srnx && srnx_already_current(in.major, in.minor))
         {
             free_rinex_data(data);
@@ -3403,11 +3828,17 @@ static int rnx2srnx(const char input_name[], struct rinex_data *p_data,
 
     /* SRNX 2.0 always uses EPO2, and SRNX 1.x never does. */
     epo2 = epochs_need_epo2(&data);
-    if (epo2 && !rnx_epoch_ps_span_ok(data.epoch, (size_t)data.epoch_used))
+    if (!rnx_epoch_ps_span_ok(data.epoch, (size_t)data.epoch_used))
     {
-        fprintf(stderr, "%s: epochs span too long for EPO2\n", input_name);
-        status = 1; goto done;
+        if (epo2)
+        {
+            fprintf(stderr, "%s: epochs span too long for EPO2\n", input_name);
+            status = 1; goto done;
+        }
+        if (g_format == FORMAT_SOC3)
+            g_format = FORMAT_SOC2;
     }
+    epo2 |= g_format == FORMAT_SOC3;
 
     /* 1. Write SRNX header (with placeholder SDIR offset).  Only SOC2 chunks
      * make a file 1.1. */
@@ -3491,7 +3922,7 @@ static int rnx2srnx(const char input_name[], struct rinex_data *p_data,
                         if ((pass == 0) != (kind == SRNX_PRED_NONE)
                             || (pass == 1 && !phase) || (pass == 2 && phase))
                             continue;
-                        socd_offsets[jj] = write_soc2_chunk(&mm, &scratch,
+                        socd_offsets[jj] = write_soc_chunk(&mm, &scratch,
                             &data, p_sv, jj, p_sys, &plans[jj], t7, input_name);
                     }
                 }
@@ -3632,12 +4063,13 @@ static void usage(FILE *out, const char *argv0)
         "SRNX input requires an explicit output name.  If it is already the\n"
         "  version that would be written (or newer), nothing is written and\n"
         "  the exit status is %d, unless --recompress is given.\n"
-        "--soc2 (the default) writes revision 1.1 SOC2 chunks, and --socd writes\n"
+        "The output is SRNX 2.0, for which readers need to support SOC3 chunks.\n"
+        "--soc2 writes revision 1.1 SOC2 chunks instead, and --socd writes\n"
         "  revision 1.0 SOCD chunks.  Files with picoseconds or flag-1 epochs are\n"
-        "  marked as 2.0.\n"
-        "--order-search chooses how SOC2 delta orders are searched (default: guess).\n"
+        "  still marked as 2.0.  Files that 2.0 cannot hold always use one of these.\n"
+        "--order-search chooses how delta orders are searched (default: guess).\n"
         "--order-margin=<percent|off> and --pred-margin=<percent|off> (default: 5)\n"
-        "  skip delta orders, or SOC2 codings with or without a predictor, whose\n"
+        "  skip delta orders, or codings with or without a predictor, whose\n"
         "  estimates are worse by more than that margin; off codes them all.\n",
         argv0, EXIT_ALREADY_CURRENT);
 }
@@ -3691,7 +4123,13 @@ int main(int argc, char *argv[])
         }
         if (!strcmp(arg, "--soc2") || !strcmp(arg, "--socd"))
         {
-            g_format = arg[5] == '2' ? FORMAT_SOC2 : FORMAT_SOCD;
+            int format = arg[5] == '2' ? FORMAT_SOC2 : FORMAT_SOCD;
+            if (g_format != FORMAT_SOC3 && (int)g_format != format)
+            {
+                fprintf(stderr, "--soc2 and --socd cannot be used together\n");
+                return EXIT_FAILURE;
+            }
+            g_format = format;
             continue;
         }
         if (!strcmp(arg, "--recompress"))
@@ -4725,7 +5163,7 @@ static int ctx_load(struct file_ctx *ctx, const char *filename)
     /* Store flag-1 epochs as rnx2srnx would. */
     err = open_input(&in, filename);
     if (!err)
-        err = load_epochs(&in, input_has_old_restarts(&in), &ctx->data,
+        err = load_epochs(&in, input_has_old_restarts(&in, NULL), &ctx->data,
             &keep_events);
     close_input(&in);
     if (err)

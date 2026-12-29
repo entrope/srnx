@@ -758,8 +758,9 @@ static void check_version(int major, int minor, const char *present,
         && !has_absent, "%s: SRNX %d.%d with %s", what, major, minor, present);
 }
 
-/** The output is SRNX 1.x unless a restart needs EPO2.  Input that already is
- * what the output would be is left alone. */
+/** The default is SRNX 2.0 with SOC3 chunks, for input that can be that, and
+ * otherwise 1.1.  Input that already is what the output would be is left
+ * alone. */
 static void test_default_version(void)
 {
 #define HEADER_TEXT \
@@ -797,10 +798,21 @@ static void test_default_version(void)
     remove("evtf_new.srnx");
     snprintf(cmd, sizeof cmd, to_new, "--soc2 evtf_test.rnx");
     ok(run_status(cmd) == 0, "convert a restart with --soc2");
-    check_version(2, 0, "SOC2", "EPOC", "restart");
+    check_version(2, 0, "SOC2", "SOC3", "restart");
     rename("evtf_new.srnx", "evtf_old.srnx");
     snprintf(cmd, sizeof cmd, to_new, "--soc2 evtf_old.srnx");
-    ok(run_status(cmd) == 2, "SRNX 2.0 with SOC2 is current");
+    ok(run_status(cmd) == 2, "SRNX 2.0 with SOC2 is current for --soc2");
+    snprintf(cmd, sizeof cmd, "\"%s\" - evtf_new.srnx <evtf_old.srnx", RNX2SRNX_PATH);
+    ok(run_status(cmd) == 0, "but not by default, from stdin");
+    remove("evtf_new.srnx");
+    snprintf(cmd, sizeof cmd, to_new, "evtf_old.srnx");
+    ok(run_status(cmd) == 0, "or from a file");
+    check_version(2, 0, "SOC3", "SOC2", "re-encoded SOC2");
+    compare("evtf_test.rnx", "evtf_new.srnx");
+    rename("evtf_new.srnx", "evtf_old.srnx");
+    ok(run_status(cmd) == 2, "SOC3 is current");
+    snprintf(cmd, sizeof cmd, to_new, "--soc2 --socd evtf_test.rnx");
+    ok(run_status(cmd) == 1, "--soc2 and --socd conflict");
     remove("evtf_test.rnx"); remove("evtf_old.srnx"); remove("evtf_new.srnx");
 }
 

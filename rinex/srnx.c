@@ -4209,6 +4209,12 @@ static void srnx_drop_prepared(struct srnx_reader *srnx)
     }
 }
 
+/* Doc comment in rnx_priv.h. */
+int srnx_has_old_columns(struct srnx_reader *srnx)
+{
+    return srnx_has_any_chunk(srnx, "SOCDSOC2");
+}
+
 /* Most columns to prepare at once. */
 #define SRNX_MAX_PREPARED 32
 

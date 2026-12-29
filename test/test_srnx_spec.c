@@ -742,7 +742,9 @@ static void test_mixed_columns(void)
 {
     static const int64_t phase[3] = { 1, 2, 3 };
     struct bytes file, payload = { .used = 0 }, packed = { .used = 0 };
-    size_t offset[2], ii;
+    size_t offset[2], len, ii;
+    const char *bytes;
+    int found = 0;
 
     start_file(&file, 2);
     put_epochs(&file, 3);
@@ -762,11 +764,18 @@ static void test_mixed_columns(void)
     write_file(&file);
 
     remove(new_path);
-    ok(run(RNX2SRNX_PATH " --recompress test_srnx_spec.srnx"
-        " test_srnx_spec_new.srnx") == 0,
-        "rnx2srnx re-encodes a file with SOC3 before SOCD");
+    ok(run(RNX2SRNX_PATH " test_srnx_spec.srnx test_srnx_spec_new.srnx") == 0,
+        "rnx2srnx upgrades a file with SOC3 before SOCD");
     ok(run(RNXCMP_PATH " test_srnx_spec.srnx test_srnx_spec_new.srnx") == 0,
-        "the new file has the same data");
+        "the upgraded file has the same data");
+    bytes = contents(new_path, &len);
+    for (ii = 0; ii + 4 <= len; ++ii)
+        found |= !memcmp(bytes + ii, "SOCD", 4) ? 1
+            : !memcmp(bytes + ii, "SOC3", 4) ? 2 : 0;
+    ok(found == 2, "the upgraded file has only SOC3");
+    remove(spec_path);
+    ok(run(RNX2SRNX_PATH " test_srnx_spec_new.srnx test_srnx_spec.srnx"
+        " 2>/dev/null") == 2, "the upgraded file is current");
 }
 
 /* ---- Unsupported drafts of version 2.0 ---- */

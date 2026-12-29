@@ -101,7 +101,7 @@ target_link_libraries(rinex_scan rinex)
 add_executable(rnxcmp bin/rnxcmp.c)
 target_link_libraries(rnxcmp rinex)
 
-add_executable(rnx2srnx bin/rnx2srnx.c)
+add_executable(rnx2srnx bin/rnx2srnx.c bin/tans_plan.c)
 target_link_libraries(rnx2srnx rinex)
 
 add_executable(rnx2srnx_search bin/rnx2srnx.c)
@@ -165,6 +165,8 @@ target_compile_definitions(test_srnx_parser PRIVATE
 add_dependencies(test_srnx_parser rnx2srnx test_fixtures)
 add_test(NAME srnx_parser COMMAND test_srnx_parser)
 set_property(TEST srnx_parser PROPERTY LABELS function)
+add_test(NAME srnx_parser_soc2 COMMAND test_srnx_parser --soc2)
+set_property(TEST srnx_parser_soc2 PROPERTY LABELS function)
 add_test(NAME srnx_parser_socd COMMAND test_srnx_parser --socd)
 set_property(TEST srnx_parser_socd PROPERTY LABELS function)
 
@@ -287,6 +289,8 @@ target_compile_definitions(test_evtf PRIVATE
 add_dependencies(test_evtf rnx2srnx srnx2rnx rnx2srnx_search rnxcmp srnx_scan)
 add_test(NAME evtf COMMAND test_evtf)
 set_property(TEST evtf PROPERTY LABELS function)
+add_test(NAME evtf_soc2 COMMAND test_evtf --soc2)
+set_property(TEST evtf_soc2 PROPERTY LABELS function)
 add_test(NAME evtf_socd COMMAND test_evtf --socd)
 set_property(TEST evtf_socd PROPERTY LABELS function)
 
@@ -298,7 +302,7 @@ add_dependencies(test_soc2 rnx2srnx)
 add_test(NAME soc2 COMMAND test_soc2)
 set_property(TEST soc2 PROPERTY LABELS function)
 
-add_executable(test_tans test/test_tans.c)
+add_executable(test_tans test/test_tans.c bin/tans_plan.c)
 target_link_libraries(test_tans rinex tap)
 target_compile_definitions(test_tans PRIVATE
     SPEC_PATH="${CMAKE_CURRENT_SOURCE_DIR}/Succinct_RINEX.md")
