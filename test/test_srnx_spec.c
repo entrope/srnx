@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: MIT-Modern-Variant
  *
  * Builds small files by hand, as Succinct_RINEX.md describes them, to check
- * how the library and tools read: files without an epoch chunk, SDIR offsets that lead nowhere, and events and
+ * how the library and tools read: values near the limits of 64 bits, files
+ * without an epoch chunk, SDIR offsets that lead nowhere, and events and
  * satellites at epochs that the file does not have.
  */
 
@@ -150,6 +151,18 @@ static const char *contents(const char *path, size_t *p_len)
     return text;
 }
 
+/** Returns the column of G01 for header code \a idx, or NULL. */
+static const int64_t *column(const struct rinex_data *data, int idx, int *p_start)
+{
+    const struct rinex_range *range = &data->sys['G' & 31].sv;
+    const struct rinex_satellite_data *sv
+        = range->start < range->end ? data->sv[range->start] : NULL;
+    *p_start = sv ? sv->start[idx] : -1;
+    return *p_start < 0 ? NULL : data->obs + *p_start;
+}
+
+/* ---- Values near the limits ---- */
+
 /** Appends a SOCD chunk for G01, which can hold any values, returning its
  * offset. */
 static size_t put_socd(struct bytes *out, const char *code,
@@ -170,6 +183,83 @@ static size_t put_socd(struct bytes *out, const char *code,
     put_uleb(&payload, packed.used);
     put(&payload, packed.data, packed.used);
     return put_chunk(out, "SOCD", &payload);
+}
+
+/** Re-encodes L1C \a phase and D1C \a doppler in each format, and from
+ * stdin (which loads them by epoch), and checks that the values stay the
+ * same. */
+static void check_reencode(const int64_t *phase, const int64_t *doppler,
+    int count, const char *what)
+{
+    static const char *const args[] = {
+        "test_srnx_spec.srnx test_srnx_spec_new.srnx",
+        "--soc2 test_srnx_spec.srnx test_srnx_spec_new.srnx",
+        "--socd test_srnx_spec.srnx test_srnx_spec_new.srnx",
+        "- test_srnx_spec_new.srnx < test_srnx_spec.srnx" };
+    struct bytes file;
+    struct rinex_data data;
+    const int64_t *obs;
+    size_t offset[2], ii;
+    char cmd[1024];
+    int start, res, same;
+
+    start_file(&file, 2);
+    put_epochs(&file, count);
+    offset[0] = put_socd(&file, "L1C", phase, count);
+    offset[1] = put_socd(&file, "D1C", doppler, count);
+    put_satellite(&file, count, offset[0], offset[1]);
+    write_file(&file);
+    for (ii = 0; ii < sizeof args / sizeof args[0]; ++ii)
+    {
+        remove(new_path);
+        snprintf(cmd, sizeof cmd, RNX2SRNX_PATH " --recompress %s", args[ii]);
+        res = run(cmd);
+        if (!res)
+            res = srnx_load(new_path, &data);
+        same = !res;
+        if (!res)
+        {
+            obs = column(&data, 0, &start);
+            same = obs && !memcmp(obs, phase, (size_t)count * sizeof *obs);
+            obs = column(&data, 1, &start);
+            same = same && obs
+                && !memcmp(obs, doppler, (size_t)count * sizeof *obs);
+            free_rinex_data(&data);
+        }
+        ok(same, "%s: rnx2srnx --recompress %s", what, args[ii]);
+    }
+}
+
+static void test_extreme_values(void)
+{
+    static const int64_t limits[6] = { INT64_MIN + 1, INT64_MAX,
+        INT64_MIN + 1, INT64_MIN + 2, INT64_MAX, 0 };
+    static const int64_t zeros[6] = { 0 };
+    int64_t phase[24], doppler[24];
+    unsigned seed = 7;
+    int ii, off;
+
+    check_reencode(limits, zeros, 6, "extreme phases");
+    check_reencode(zeros, limits, 6, "extreme Doppler");
+
+    /* With the predictor that rnx2srnx chooses, minus half of the phase's
+     * change over two seconds, every residual is -2^63 or -2^63 + 1. */
+    phase[0] = 0;
+    for (ii = 1; ii < 24; ++ii)
+    {
+        seed = seed * 1103515245u + 12345;
+        phase[ii] = phase[ii - 1] - 2 * (int64_t)(seed >> 8 & 0x3FFFFF) - 2;
+    }
+    for (off = 0; off < 2; ++off)
+    {
+        for (ii = 0; ii < 24; ++ii)
+        {
+            int64_t change = ii > 0 && ii < 23 ? phase[ii - 1] - phase[ii + 1] : 200;
+            doppler[ii] = INT64_MIN + off + change / 2;
+        }
+        check_reencode(phase, doppler, 24, off ? "residuals of -2^63 + 1"
+            : "residuals of -2^63");
+    }
 }
 
 /* ---- Unsupported drafts of version 2.0 ---- */
@@ -711,6 +801,7 @@ int main(void)
 {
     plan(NO_PLAN);
 
+    test_extreme_values();
     test_drafts();
     test_bad_satellite();
     test_no_epochs();

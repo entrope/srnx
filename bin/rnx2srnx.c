@@ -125,6 +125,7 @@ static int64_t gcd(int64_t a, int64_t b)
 /** Compute 8 * count delta values into \a d (caller-owned, 8 * count elements).
  * d[ord * count + i] = ord-th order difference at index i,
  * where order 0 is the raw scaled values (with d[ord][-1] = 0 implied).
+ * Differences wrap modulo 2^64, as the decoder's sums do.
  */
 static void compute_delta_matrix(int64_t *d, const int64_t *scaled, int count)
 {
@@ -139,7 +140,7 @@ static void compute_delta_matrix(int64_t *d, const int64_t *scaled, int count)
         int64_t *curr = d + ord * count;
         curr[0] = prev[0];
         for (ii = 1; ii < count; ++ii)
-            curr[ii] = prev[ii] - prev[ii - 1];
+            curr[ii] = (int64_t)((uint64_t)prev[ii] - (uint64_t)prev[ii - 1]);
     }
 }
 
@@ -1090,7 +1091,8 @@ static int soc2_same_band(const struct rinex_system_data *p_sys,
  * \a scale under predictor \a pr, with reference values \a ref_vals and
  * satellite epoch times \a t7: each entry is the scaled residual
  * x / scale - q, or SOC2_ABSENT, or SOC2_UNPRED.  With kind 0, residuals
- * are just x / scale.  Returns the number of residuals. */
+ * are just x / scale.  Returns the number of residuals, which are modulo
+ * 2^64, so one may (very rarely) look like a marker. */
 static int soc2_build_seq(int64_t *seq, const int64_t *obs, int count,
     int64_t scale, const struct soc2_pred *pr, const int64_t *ref_vals,
     const int64_t *t7)
@@ -1136,7 +1138,7 @@ static int soc2_build_seq(int64_t *seq, const int64_t *obs, int count,
         }
         else if (avail)
         {
-            seq[kk] = obs[kk] / scale - pp;
+            seq[kk] = (int64_t)((uint64_t)(obs[kk] / scale) - (uint64_t)pp);
             coded++;
         }
         else
@@ -2660,10 +2662,13 @@ static void emit_rice_blocks(struct wbuf *packed, const int64_t *ord_vals,
 
 /** Encode SOC2 packed observation data for \a seq[] (scaled residuals or
  * SOC2_ABSENT / SOC2_UNPRED markers; \a obs[] supplies unpredicted
- * values) into \a out, with its ULEB128 length prefix. */
+ * values) into \a out, with its ULEB128 length prefix.  SOC2_UNPRED is a
+ * marker only if \a predicted says there is a predictor. */
 static void encode_soc2_packed(struct wbuf *out, struct rnx2srnx_scratch *scratch,
-    const int64_t *seq, const int64_t *obs, int count, int64_t scale)
+    const int64_t *seq, const int64_t *obs, int count, int64_t scale,
+    int predicted)
 {
+    const int64_t least = predicted ? SOC2_UNPRED + 1 : SOC2_ABSENT + 1;
     struct wbuf packed;
     struct block_choice *cached_choices = NULL;
     const int64_t *ord_vals = NULL;
@@ -2671,7 +2676,7 @@ static void encode_soc2_packed(struct wbuf *out, struct rnx2srnx_scratch *scratc
     int ii, pi, n_coded = 0, order = 0;
 
     for (ii = 0; ii < count; ++ii)
-        if (seq[ii] > SOC2_UNPRED)
+        if (seq[ii] >= least)
             coded[n_coded++] = seq[ii];
     if (n_coded > 0)
     {
@@ -2695,7 +2700,7 @@ static void encode_soc2_packed(struct wbuf *out, struct rnx2srnx_scratch *scratc
     for (ii = 0, pi = 0; ii < count; )
     {
         int run = 1, jj;
-        if (seq[ii] == SOC2_ABSENT || seq[ii] == SOC2_UNPRED)
+        if (seq[ii] < least)
         {
             while (ii + run < count && seq[ii + run] == seq[ii])
                 run++;
@@ -2708,7 +2713,7 @@ static void encode_soc2_packed(struct wbuf *out, struct rnx2srnx_scratch *scratc
         else
         {
             const struct block_choice *choices = cached_choices;
-            while (ii + run < count && seq[ii + run] > SOC2_UNPRED)
+            while (ii + run < count && seq[ii + run] >= least)
                 run++;
             /* Whole-sequence choices are valid only for a single run. */
             if (!(pi == 0 && run == n_coded))
@@ -2771,7 +2776,7 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
     const char *lli_arr, *ssi_arr;
     unsigned char *sym;
     size_t offset, ssi_plain, ssi_pred = SIZE_MAX, cost[2];
-    int obs_count, ii, bad, n_cand, best, ssi_ref = 0, coded[2];
+    int obs_count, ii, jj, bad, n_cand, best, ssi_ref = 0, n_resid, coded[2];
     int64_t obs_gcd;
 
     if (sv->start[sig_idx] < 0)
@@ -2815,9 +2820,17 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
     n_cand = plan->pred.kind != SRNX_PRED_NONE ? 2 : 1;
     for (ii = 0; ii < n_cand; ++ii)
     {
-        soc2_build_seq(scratch->seq + (size_t)ii * scratch->cap, obs_arr,
-            obs_count, obs_gcd, pred[ii],
+        n_resid = soc2_build_seq(scratch->seq + (size_t)ii * scratch->cap,
+            obs_arr, obs_count, obs_gcd, pred[ii],
             ii ? data->obs + sv->start[pred[ii]->ref] : NULL, t7);
+        /* The predictor is unusable if a residual looks like a marker. */
+        for (jj = 0; ii && jj < obs_count; ++jj)
+            n_resid -= scratch->seq[scratch->cap + (size_t)jj] > SOC2_UNPRED;
+        if (ii && n_resid)
+        {
+            n_cand = 1;
+            break;
+        }
         coded[ii] = 1;
     }
     if (n_cand == 2 && g_pred_margin >= 0)
@@ -2838,8 +2851,9 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
         wbuf_init(&packed[ii]);
         if (!coded[ii])
             continue;
-        encode_soc2_packed(&packed[ii], scratch, scratch->seq + (size_t)ii * scratch->cap,
-            obs_arr, obs_count, obs_gcd);
+        encode_soc2_packed(&packed[ii], scratch,
+            scratch->seq + (size_t)ii * scratch->cap, obs_arr, obs_count,
+            obs_gcd, ii);
         cost[ii] = soc2_pred_bytes(pred[ii]) + packed[ii].used;
         if (best < 0 || cost[ii] < cost[best])
             best = ii;

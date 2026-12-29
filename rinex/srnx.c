@@ -3030,7 +3030,7 @@ static void undelta_and_scale(
 )
 {
     unsigned int scale = p_socd->scale;
-    int64_t y0, y1, y2, y3, y4, y5, y6;
+    uint64_t y0, y1, y2, y3, y4, y5, y6; /* sums are modulo 2^64 */
     int ii;
 
     /* Load current delta state. */
