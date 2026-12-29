@@ -4215,6 +4215,32 @@ int srnx_has_old_columns(struct srnx_reader *srnx)
     return srnx_has_any_chunk(srnx, "SOCDSOC2");
 }
 
+/* Doc comment in rnx_priv.h. */
+int srnx_get_coded_values(struct srnx_reader *srnx,
+    struct srnx_satellite_name name, int obs_idx, int64_t **p_vals,
+    uint64_t *p_count)
+{
+    struct soc_fields fields = { 0 };
+    int64_t *vals;
+    int res;
+
+    *p_count = 0;
+    res = srnx_open_obs_internal(srnx, name, obs_idx, 0, &fields, NULL);
+    if (res)
+        return res;
+    if (!fields.soc3)
+        return SRNX_UNKNOWN_CODE;
+    vals = realloc(*p_vals, (fields.packed.n_coded + 1) * sizeof *vals);
+    if (!vals)
+        return ENOMEM;
+    *p_vals = vals;
+    fields.packed.order = 0; /* keep deltas as they are */
+    res = soc3_decode_tokens(srnx, &fields.packed, vals);
+    if (!res)
+        *p_count = fields.packed.n_coded;
+    return res;
+}
+
 /* Most columns to prepare at once. */
 #define SRNX_MAX_PREPARED 32
 

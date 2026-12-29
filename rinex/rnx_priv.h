@@ -1001,6 +1001,23 @@ int srnx_get_presence_runs(
  * file count as "no". */
 int srnx_has_old_columns(struct srnx_reader *srnx);
 
+/** Reads the values that the tokens of a SOC3 chunk stand for: last-level
+ * deltas or, with a filter, its residuals.  srnx_fit_tables fits the token
+ * tables to them.
+ *
+ * \param[in] srnx SRNX reader to use.
+ * \param[in] name Satellite to read from.
+ * \param[in] obs_idx Index of the observation code to read.
+ * \param[in,out] p_vals Receives a (re)allocated array of values; must be
+ *   initialized to NULL for a fresh call.
+ * \param[out] p_count Receives the number of values.
+ * \returns Zero on success, SRNX_UNKNOWN_CODE if the satellite's values are
+ *   in another kind of chunk, or another non-zero error number on error.
+ */
+int srnx_get_coded_values(struct srnx_reader *srnx,
+    struct srnx_satellite_name name, int obs_idx, int64_t **p_vals,
+    uint64_t *p_count);
+
 /** Fills \a n_obs[32] (indexed the same way as rinex_parser.n_obs) from
  * \a srnx's already-parsed RHDR observation-code tables.
  *

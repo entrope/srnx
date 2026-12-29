@@ -243,6 +243,31 @@ completely when it is opened (its blocks hold up to 2048 values, and
 predictions need the reference column), and each `srnx_reader` caches the reference columns
 it decodes until it is closed.
 
+### srnx_fit_tables
+
+Fits the token tables of `SOC3` chunks.  The tables are a fixed part of the
+format, so this is only for experiments with the format.
+
+It reads files from `rnx2srnx`, chooses blocks as the encoder would, and
+fits tables to those blocks until that no longer helps:
+
+```bash
+srnx_fit_tables -v --threads=16 data/*.srnx > tables.txt
+```
+
+By default, it reads about 200,000 values of each file (`--values=N`), and
+weights them so that the result has the least total size for all of the
+files.  `--start=FILE` starts from the tables in `FILE`, or from the present ones if
+that is `-`.  To compare tables on other files than they were fitted to, use
+`--eval`, which prints the bits per value for each sample interval; it uses
+the present tables, or those from `--start=FILE`.
+
+To try other tables in `rnx2srnx` and the library, replace the rows in `rinex/rnx_tans.c` with
+the output, and those in Appendix B of `Succinct_RINEX.md` with the output of
+`--passes=0 --start=tables.txt --markdown`.  The `tans` test checks that
+they agree.  SRNX 2.0 files can only be read with the tables that they were
+written with, so such a build is incompatible with every other.
+
 ### rnx2srnx_search
 
 Compression-measurement clone of `rnx2srnx` used to evaluate which set

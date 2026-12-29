@@ -108,6 +108,9 @@ add_executable(rnx2srnx_search bin/rnx2srnx.c)
 target_compile_definitions(rnx2srnx_search PRIVATE RNX2SRNX_SEARCH)
 target_link_libraries(rnx2srnx_search rinex)
 
+add_executable(srnx_fit_tables bin/srnx_fit_tables.c bin/tans_plan.c)
+target_link_libraries(srnx_fit_tables rinex m Threads::Threads)
+
 add_executable(srnx_scan bin/srnx_scan.c)
 target_link_libraries(srnx_scan rinex)
 
@@ -306,7 +309,11 @@ set_property(TEST soc2 PROPERTY LABELS function)
 add_executable(test_tans test/test_tans.c bin/tans_plan.c)
 target_link_libraries(test_tans rinex tap)
 target_compile_definitions(test_tans PRIVATE
+    FIT_TABLES_PATH="$<TARGET_FILE:srnx_fit_tables>"
+    FIXTURE_PATH="${TEST_V3_FIXTURE}"
+    RNX2SRNX_PATH="$<TARGET_FILE:rnx2srnx>"
     SPEC_PATH="${CMAKE_CURRENT_SOURCE_DIR}/Succinct_RINEX.md")
+add_dependencies(test_tans rnx2srnx srnx_fit_tables test_fixtures)
 add_test(NAME tans COMMAND test_tans)
 set_property(TEST tans PROPERTY LABELS function)
 

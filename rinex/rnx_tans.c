@@ -7,9 +7,9 @@
 #include <pthread.h>
 
 /* These are part of the format (Appendix B of Succinct_RINEX.md).  Each row
- * is how many of the RNX_TANS_SIZE states yield each token.  They were
- * fitted to 4308 files from CORS stations, with sample intervals from 1 to
- * 30 s, on six days of 2026. */
+ * is how many of the RNX_TANS_SIZE states yield each token.  srnx_fit_tables
+ * fitted them to 4308 files from CORS stations, with sample intervals from 1
+ * to 30 s, on six days of 2026. */
 const uint16_t rnx_tans_freq[RNX_TANS_TABLES][RNX_TANS_TOKENS] = {
     { 489, 12, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
     { 474, 0, 1, 0, 0, 7, 8, 4, 3, 0, 0, 1, 1, 6, 0, 5, 1, 1, 0 },

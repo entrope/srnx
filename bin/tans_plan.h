@@ -1,6 +1,9 @@
 /** tans_plan.h - Chooses the blocks of table-coded (SOC3) values.
  * Copyright 2026 Michael Poole.
  * SPDX-License-Identifier: MIT-Modern-Variant
+ *
+ * This is shared by the encoder in rnx2srnx.c and by srnx_fit_tables,
+ * which fits the token tables for the blocks that the encoder will choose.
  */
 
 #if !defined(TANS_PLAN_H_2f0c7be1_4b0e_4c55_9d6e_7a1f3c5e8d20)
