@@ -54,7 +54,6 @@ rinex_error_t rnx_ensure_sats(struct rnx_v234_parser *p)
 
 RNX_RESOLVE(rinex_error_t, read_v2_observations,
     (struct rnx_v234_parser *p, const char *epoch, const char *obs),
-    (p, epoch, obs),
     avx2, neon)
 
 /* Doc comment in rnx_priv.h */
@@ -275,7 +274,6 @@ rinex_error_t rnx_v2_read_record(struct rnx_v234_parser *p, int res)
 
 RNX_RESOLVE(rinex_error_t, read_v34_observations,
     (struct rnx_v234_parser *p, const char obs[]),
-    (p, obs),
     avx2, neon)
 
 /* Doc comment in rnx_priv.h. */

@@ -826,13 +826,6 @@ int srnx_open(struct srnx_reader **p_srnx, const char filename[], int flags)
     file_size = sbuf.st_size;
 
     /* Memory-map the file. */
-    if (!rnx_page_size && rnx_mmap_init())
-    {
-        res = errno;
-        srnx_errorf(srnx, "rnx_mmap_init failed: %s", strerror(res));
-        close(fd);
-        return res;
-    }
     tot_len = (file_size + RINEX_EXTRA + rnx_page_size - 1) & -rnx_page_size;
     addr = rnx_mmap_padded(fd, 0, file_size, tot_len);
     if (addr == MAP_FAILED)

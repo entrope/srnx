@@ -128,7 +128,6 @@ int rnx_find_header
 
 RNX_RESOLVE(int, get_n_newlines,
     (struct rinex_parser *p, uint64_t whence, int n_lines),
-    (p, whence, n_lines),
     avx2, neon)
 
 /* Documentation comment in rnx_priv.h. */

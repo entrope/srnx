@@ -36,30 +36,17 @@ struct rinex_stream_mmap
 /* Documentation comment in rnx_priv.h. */
 long rnx_page_size;
 
-/* Documentation comment in rnx_priv.h. */
-int rnx_mmap_init(void)
+/** Sets #rnx_page_size before any threads can use it. */
+__attribute__((constructor))
+static void rnx_mmap_init(void)
 {
-    if (!rnx_page_size)
-    {
-        rnx_page_size = sysconf(_SC_PAGE_SIZE);
-        if (rnx_page_size <= 0)
-        {
-            return 1;
-        }
-    }
-
-    return 0;
+    rnx_page_size = sysconf(_SC_PAGE_SIZE);
 }
 
 /* Documentation comment in rnx_priv.h. */
 void *rnx_mmap_padded(int fd, off_t offset, size_t f_len, size_t tot_len)
 {
     void *addr;
-
-    if (!rnx_page_size && rnx_mmap_init())
-    {
-        return MAP_FAILED;
-    }
 
     addr = mmap(NULL, tot_len, PROT_READ, MAP_PRIVATE | MAP_ANON, 0, 0);
     if (addr != MAP_FAILED)
@@ -197,12 +184,6 @@ struct rinex_stream *rinex_mmap_stream(const char *filename)
     str = calloc(1, sizeof *str);
     if (str == NULL)
     {
-        return NULL;
-    }
-
-    if (!rnx_page_size && rnx_mmap_init())
-    {
-        free(str);
         return NULL;
     }
 

@@ -8,9 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-RNX_RESOLVE_VOID(transpose,
+RNX_RESOLVE(void, transpose,
     (int64_t *out, const char *in, int bits, int count),
-    (out, in, bits, count),
     avx2)
 
 void transpose(int64_t *out, const char *in, int bits, int count)

@@ -480,7 +480,8 @@ enum srnx_errno
     SRNX_BAD_DIGEST = -11
 };
 
-/** rnx_page_size is the value of sysconf(_SC_PAGE_SIZE). */
+/** rnx_page_size is the value of sysconf(_SC_PAGE_SIZE).  It is set when the
+ * library is loaded. */
 extern long rnx_page_size;
 
 /** rnx_version_type is the header text "RINEX VERSION / TYPE".
@@ -589,12 +590,6 @@ struct crx_v23_parser
     /** sattab_alloc is the allocated length of #sattab. */
     int sattab_alloc;
 };
-
-/** Initializes #rnx_page_size and other internal mmap state.
- *
- * \returns Zero on success, non-zero (setting errno) on failure.
- */
-int rnx_mmap_init(void);
 
 /** Memory-maps a zero-padded block from \a fd for reading.
  *
@@ -1006,28 +1001,16 @@ int rnx_parse_satid
         CHECK_##SIMD_8(RETTYPE, SUFFIX, PROTOTYPE) \
         CHECK_##SIMD_9(RETTYPE, SUFFIX, PROTOTYPE)
 
-#define RNX_RESOLVE(RETTYPE, SUFFIX, PROTOTYPE, ARGS, ...) \
-    static RETTYPE rnx_resolve_##SUFFIX PROTOTYPE; \
-    RETTYPE (*rnx_##SUFFIX) PROTOTYPE = &rnx_resolve_##SUFFIX; \
-    RETTYPE rnx_resolve_##SUFFIX PROTOTYPE \
+/* Defines the function pointer rnx_<SUFFIX>, and chooses its target when the
+ * library is loaded, before any threads can call it. */
+#define RNX_RESOLVE(RETTYPE, SUFFIX, PROTOTYPE, ...) \
+    RETTYPE (*rnx_##SUFFIX) PROTOTYPE; \
+    __attribute__((constructor)) \
+    static void rnx_resolve_##SUFFIX(void) \
     { \
         const char *simd = getenv("RINEX_SIMD"); \
-        rnx_##SUFFIX = NULL; \
         CHECK_MULTIPLE(RETTYPE, SUFFIX, PROTOTYPE, __VA_ARGS__, \
             std, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL ) \
-        return rnx_##SUFFIX ARGS; \
-    }
-
-#define RNX_RESOLVE_VOID(SUFFIX, PROTOTYPE, ARGS, ...) \
-    static void rnx_resolve_##SUFFIX PROTOTYPE; \
-    void (*rnx_##SUFFIX) PROTOTYPE = &rnx_resolve_##SUFFIX; \
-    void rnx_resolve_##SUFFIX PROTOTYPE \
-    { \
-        const char *simd = getenv("RINEX_SIMD"); \
-        rnx_##SUFFIX = NULL; \
-        CHECK_MULTIPLE(void, SUFFIX, PROTOTYPE, __VA_ARGS__, \
-            std, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL) \
-        rnx_##SUFFIX ARGS; \
     }
 
 #endif /* !defined(RNX_PRIV_H_a03d7227_442c_4822_a2d2_04bd8c5ff3e4) */
