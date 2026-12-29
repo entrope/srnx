@@ -4,6 +4,7 @@
  */
 
 #include "srnx.h"
+#include "srnx_nav.h"
 #include "rinex/rnx_priv.h" /* rnx_page_size, rnx_find_header(), etc. */
 #include "rinex/rinex_load.h"
 #include "digest.h"
@@ -102,6 +103,13 @@ struct srnx_reader
 
     /** Offset of the SDIR chunk, if any. */
     int64_t sdir_offset;
+
+    /** Offset of the ADIR chunk, or zero if there is none.  Files from
+     * older writers may have an arbitrary value here. */
+    uint64_t adir_offset;
+
+    /** Nonzero if the SRNX chunk has data after the fields that we know. */
+    int header_extra;
 
     /** Offset of the EPOC or EPO2 chunk, if any; negative if unknown. */
     int64_t epoc_offset;
@@ -700,6 +708,19 @@ int srnx_open_buffer(
         srnx->sdir_offset = (int64_t)ul;
     }
 
+    /* Read the ADIR chunk offset.  It used to be padding, so a bad value
+     * means only that there is no such chunk. */
+    {
+        const char *adir = rptr, *end = payload_end;
+        if (epoc_uleb128(&adir, end, &srnx->adir_offset))
+        {
+            srnx->adir_offset = 0;
+            adir = rptr;
+        }
+        while (adir < end)
+            srnx->header_extra |= *adir++ != 0;
+    }
+
     /* Check that the next chunk is RHDR. */
     chunk = payload_end + chunk_digest_length;
     if (!memcmp(chunk, "RHDZ", 4))
@@ -1112,6 +1133,99 @@ static int srnx_chunk_at(
     return verify_chunk_digest(srnx, chunk);
 }
 
+/** Reads the ADIR entry at \a *p_entry and advances past it.
+ *
+ * \param[in] srnx SRNX file to read.
+ * \param[in,out] p_entry Pointer to the entry.
+ * \param[in] end End of the ADIR payload.
+ * \param[out] aux Receives the chunk's FOURCC, key and offset.
+ * \returns Zero on success, or SRNX_CORRUPT.
+ */
+static int srnx_read_adir_entry(
+    struct srnx_reader *srnx,
+    const char **p_entry,
+    const char *end,
+    struct srnx_aux *aux
+)
+{
+    int64_t rel;
+
+    memset(aux, 0, sizeof *aux);
+    if (end - *p_entry >= 4)
+    {
+        memcpy(aux->fourcc, *p_entry, 4);
+        *p_entry += 4;
+        if (!epoc_uleb128(p_entry, end, &aux->key)
+            && !epoc_sleb128(p_entry, end, &rel))
+        {
+            aux->offset = srnx->adir_offset + (uint64_t)rel;
+            return 0;
+        }
+    }
+    srnx_errorf(srnx, "bad auxiliary chunk directory");
+    return SRNX_CORRUPT;
+}
+
+/* Doc comment in srnx.h. */
+int srnx_get_aux(struct srnx_reader *srnx, int index, struct srnx_aux *aux)
+{
+    const char *entry, *end;
+    uint64_t len;
+    int res;
+
+    memset(aux, 0, sizeof *aux);
+    if (!srnx || !srnx->data || index < 0)
+        return SRNX_BAD_STATE;
+    srnx->errmsg[0] = '\0';
+    if (!srnx->adir_offset)
+        return SRNX_NO_CHUNK;
+    res = srnx_chunk_at(srnx, "ADIR", srnx->adir_offset, &entry, &len);
+    if (res)
+        return res;
+
+    for (end = entry + len; entry < end; )
+    {
+        res = srnx_read_adir_entry(srnx, &entry, end, aux);
+        if (res)
+            return res;
+        if (index-- > 0)
+            continue;
+        res = srnx_chunk_at(srnx, aux->fourcc, aux->offset,
+            &aux->payload, &len);
+        if (res == SRNX_NO_CHUNK)
+        {
+            srnx_errorf(srnx, "no %.4s chunk where ADIR says it is",
+                aux->fourcc);
+            res = SRNX_CORRUPT;
+        }
+        if (res)
+            return res;
+        aux->payload_len = (size_t)len;
+        aux->chunk = srnx->data + aux->offset;
+        aux->chunk_len = (size_t)(aux->payload - aux->chunk) + (size_t)len
+            + (size_t)rnx_digest_length(srnx->chunk_digest);
+        aux->digest = srnx->chunk_digest;
+        return 0;
+    }
+    return SRNX_NO_CHUNK;
+}
+
+/** Checks whether ADIR lists a chunk at \a offset. */
+static int srnx_is_aux(struct srnx_reader *srnx, const char *adir,
+    const char *adir_end, uint64_t offset)
+{
+    struct srnx_aux aux;
+
+    while (adir < adir_end)
+    {
+        if (srnx_read_adir_entry(srnx, &adir, adir_end, &aux))
+            return 0;
+        if (aux.offset == offset)
+            return 1;
+    }
+    return 0;
+}
+
 /** Looks for any chunk of the types in \a fourccs, which lists them one
  * right after another.  This does not check digests.
  *
@@ -1135,6 +1249,120 @@ static int srnx_has_any_chunk(const struct srnx_reader *srnx,
         if (epoc_uleb128(&ptr, end, &len) || len > (uint64_t)(end - ptr))
             break;
         pos = (uint64_t)(ptr - srnx->data) + len + digest_len;
+    }
+    return 0;
+}
+
+/* Doc comment in srnx.h. */
+const char *srnx_unaccounted(struct srnx_reader *srnx)
+{
+    static const char known[][5] = {
+        "EPOC", "EPO2", "EVTF", "SATE", "SOCD", "SOC2", "SOC3", "SDIR",
+        "RCLK"
+    };
+    const char *adir = NULL, *adir_end = NULL, *ptr;
+    const char *end = srnx->data + srnx->data_size;
+    uint64_t len, pos;
+    size_t ii;
+    int res;
+
+    srnx->errmsg[0] = '\0';
+    if (srnx->header_extra)
+        return srnx_errorf(srnx, "unrecognized data in the SRNX chunk");
+    if (srnx->adir_offset)
+    {
+        res = srnx_chunk_at(srnx, "ADIR", srnx->adir_offset, &adir, &len);
+        if (res == SRNX_NO_CHUNK)
+            return srnx_errorf(srnx, "unrecognized data in the SRNX chunk");
+        if (res)
+            return srnx->errmsg[0] ? srnx->errmsg
+                : srnx_errorf(srnx, "bad ADIR chunk");
+        adir_end = adir + len;
+    }
+
+    for (pos = (uint64_t)srnx->next_offset; pos < srnx->data_size;
+        pos = (uint64_t)(ptr - srnx->data) + len
+            + (uint64_t)rnx_digest_length(srnx->chunk_digest))
+    {
+        ptr = srnx->data + pos + 4;
+        if (srnx->data_size - pos < 5 || epoc_uleb128(&ptr, end, &len)
+            || len > (uint64_t)(end - ptr))
+            return srnx_errorf(srnx, "bad chunk at %"PRIu64, pos);
+        for (ii = 0; ii < sizeof known / sizeof known[0]; ++ii)
+            if (!memcmp(srnx->data + pos, known[ii], 4))
+                break;
+        if (ii < sizeof known / sizeof known[0]
+            || (adir && pos == srnx->adir_offset)
+            || srnx_is_aux(srnx, adir, adir_end, pos))
+            continue;
+        return srnx_errorf(srnx, "unrecognized chunk at %"PRIu64
+            " that ADIR does not list", pos);
+    }
+    return NULL;
+}
+
+/** Finds the \a index'th supported NAVM chunk of \a srnx.
+ * See srnx_find_nav() for the results.
+ */
+static int srnx_locate_nav(
+    struct srnx_reader *srnx,
+    int index,
+    struct srnx_aux *aux
+)
+{
+    int ii, res;
+
+    if (index < 0)
+        return SRNX_BAD_STATE;
+    for (ii = 0; !(res = srnx_get_aux(srnx, ii, aux)); ++ii)
+        if (!memcmp(aux->fourcc, "NAVM", 4) && aux->key <= INT_MAX
+            && srnx_nav_bits((int)aux->key) && index-- == 0)
+            return 0;
+    return res;
+}
+
+/* Doc comment in srnx_nav.h. */
+int srnx_find_nav(
+    struct srnx_reader *srnx,
+    int index,
+    int *p_format,
+    int64_t *p_offset
+)
+{
+    struct srnx_aux aux;
+    int res;
+
+    res = srnx_locate_nav(srnx, index, &aux);
+    if (res)
+        return res;
+    if (p_format)
+        *p_format = (int)aux.key;
+    if (p_offset)
+        *p_offset = (int64_t)aux.offset;
+    return 0;
+}
+
+/* Doc comment in srnx_nav.h. */
+int srnx_read_nav(struct srnx_reader *srnx, int index, struct srnx_nav *nav)
+{
+    struct srnx_aux aux;
+    const char *err;
+    int res;
+
+    memset(nav, 0, sizeof *nav);
+    res = srnx_locate_nav(srnx, index, &aux);
+    if (res)
+        return res;
+    err = srnx_nav_decode(nav, aux.payload, aux.payload_len);
+    if (!err && (uint64_t)nav->format != aux.key)
+    {
+        srnx_nav_free(nav);
+        err = "NAVM chunk has a different message format than ADIR says";
+    }
+    if (err)
+    {
+        srnx_errorf(srnx, "%s", err);
+        return SRNX_CORRUPT;
     }
     return 0;
 }

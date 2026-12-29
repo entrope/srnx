@@ -173,6 +173,58 @@ int srnx_next_special_event(
     uint64_t *epoch_index
 );
 
+/** srnx_aux describes an auxiliary chunk, which holds data other than
+ * observations.  Pointers are valid until the reader is closed.
+ */
+struct srnx_aux
+{
+    /** fourcc is the NUL-terminated chunk type. */
+    char fourcc[5];
+
+    /** digest identifies the per-chunk digest at the end of #chunk. */
+    int digest;
+
+    /** key is a number whose meaning depends on the chunk type. */
+    uint64_t key;
+
+    /** offset is the file offset of the chunk. */
+    uint64_t offset;
+
+    /** chunk holds the whole chunk, including its digest. */
+    const char *chunk;
+
+    /** chunk_len is the length of #chunk. */
+    size_t chunk_len;
+
+    /** payload is the chunk's payload, within #chunk. */
+    const char *payload;
+
+    /** payload_len is the length of #payload. */
+    size_t payload_len;
+};
+
+/** Finds an auxiliary chunk and checks its digest.  See srnx_nav.h for
+ * reading navigation messages.
+ *
+ * \param[in] srnx SRNX reader object.
+ * \param[in] index Index of the chunk in the auxiliary directory.
+ * \param[out] aux Receives a description of the chunk.
+ * \returns Zero on success, SRNX_NO_CHUNK (a negative value, for which
+ *   srnx_error() is NULL) if there are no more chunks, or another
+ *   non-zero error number on error.
+ */
+int srnx_get_aux(struct srnx_reader *srnx, int index, struct srnx_aux *aux);
+
+/** Looks for anything in an SRNX file that would be lost by a program
+ * that rewrites its observations and copies the chunks that
+ * srnx_get_aux() finds.
+ *
+ * \param[in] srnx SRNX reader object.
+ * \returns NULL if there is nothing like that, else an explanation, which
+ *   is valid until the next call that uses \a srnx.
+ */
+const char *srnx_unaccounted(struct srnx_reader *srnx);
+
 /** Retrieves the list of satellites observed in \a srnx.
  *
  * \param[in] srnx SRNX reader object.

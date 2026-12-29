@@ -41,9 +41,10 @@ else()
 endif()
 add_compile_definitions($<$<BOOL:${HAVE_AVX2}>:HAVE_AVX2>)
 
-add_compile_definitions(HAVE_BLAKE3)
+add_compile_definitions(HAVE_BLAKE3 HAVE_ZSTD)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(BLAKE3 REQUIRED libblake3)
+pkg_check_modules(ZSTD REQUIRED libzstd)
 
 add_library(rinex SHARED
     rinex/crx_parse.c
@@ -62,6 +63,7 @@ add_library(rinex SHARED
     rinex/rnx_priv.c
     rinex/rnx_tans.c
     rinex/srnx.c
+    rinex/srnx_nav.c
     rinex/srnx_parse.c
     rinex/transpose.c
     python/rinex_bridge.c)
@@ -70,9 +72,9 @@ add_library(rinex SHARED
 set_target_properties(rinex PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION})
-target_include_directories(rinex PRIVATE ${BLAKE3_INCLUDE_DIRS})
-target_link_directories(rinex PRIVATE ${BLAKE3_LIBRARY_DIRS})
-target_link_libraries(rinex PRIVATE ${BLAKE3_LIBRARIES}
+target_include_directories(rinex PRIVATE ${BLAKE3_INCLUDE_DIRS} ${ZSTD_INCLUDE_DIRS})
+target_link_directories(rinex PRIVATE ${BLAKE3_LIBRARY_DIRS} ${ZSTD_LIBRARY_DIRS})
+target_link_libraries(rinex PRIVATE ${BLAKE3_LIBRARIES} ${ZSTD_LIBRARIES}
     Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     target_compile_options(rinex PRIVATE -msse4.2)
@@ -352,6 +354,13 @@ target_compile_definitions(test_srnx_spec PRIVATE
 add_dependencies(test_srnx_spec rnx2srnx srnx2rnx srnx_scan rnxcmp)
 add_test(NAME srnx_spec COMMAND test_srnx_spec)
 set_property(TEST srnx_spec PROPERTY LABELS function)
+
+add_executable(test_srnx_nav test/test_srnx_nav.c)
+target_include_directories(test_srnx_nav PRIVATE ${ZSTD_INCLUDE_DIRS})
+target_link_directories(test_srnx_nav PRIVATE ${ZSTD_LIBRARY_DIRS})
+target_link_libraries(test_srnx_nav rinex tap ${ZSTD_LIBRARIES})
+add_test(NAME srnx_nav COMMAND test_srnx_nav)
+set_property(TEST srnx_nav PROPERTY LABELS function)
 
 # Run each test in its own directory.  Tests write temporary files with
 # fixed names, and some programs are run by more than one test, so this

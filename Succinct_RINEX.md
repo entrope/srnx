@@ -119,12 +119,16 @@ remains a valid file of that revision.
 
 Earlier editions of this document required readers to reject files with
 a newer minor version, and some readers do so.
+For that reason, the presence of [auxiliary chunks](#auxiliary-chunks),
+which were added at the same time as revision 2.0, does not affect either
+version number.
 
 ### SRNX FOURCC Codes
 
 In the following table, Count indicates how many times the chunk may
 occur in a single SRNX file, and Since is the first revision that has the
 chunk.
+Auxiliary chunks may be used in a file of any revision.
 
 | FOURCC | Count | Since | Description |
 | :----: | :---: | :---: | :---------- |
@@ -135,7 +139,9 @@ chunk.
 | [EVTF](#evtf-chunk) | Any | 1.0 | Special event flag and data |
 | [SOC3](#soc3-chunk) | Any | 2.0 | Satellite observation code data, version 3 |
 | [SATE](#sate-chunk) | Any | 1.0 | Satellite observation metadata |
+| [NAVM](#navm-chunk) | Any | Auxiliary | Navigation messages |
 | [SDIR](#sdir-chunk) | 0..1 | 1.0 | Satellite directory |
+| [ADIR](#adir-chunk) | 0..1 | Auxiliary | Auxiliary directory |
 
 [Appendix A](#appendix-a-legacy-formats) describes these chunks:
 
@@ -169,6 +175,41 @@ Additional chunks, if any are present, MAY appear in any order, but:
 - Chunks with different FOURCC codes MAY be interleaved.
   This is helpful in reducing the offsets stored in the `SATE` chunks.
 
+### Auxiliary Chunks
+
+*Auxiliary chunks* hold data that is not needed to reconstruct the RINEX
+observation file, and a reader that only wants observations can ignore
+them.
+The [`ADIR`](#adir-chunk) chunk lists them, and is the only way to find them.
+
+- `ADIR` MUST list every auxiliary chunk in the file.
+- An auxiliary chunk other than `ADIR` MUST NOT contain the offset of any
+  chunk, whether absolute or relative, or depend in any other way on
+  where chunks are in the file.
+  If it needs to refer to another auxiliary chunk, it can use that
+  chunk's FOURCC and key.
+- An auxiliary chunk MUST NOT depend on the contents of observation
+  chunks, and an observation chunk MUST NOT refer to auxiliary chunks.
+
+These rules let a program copy auxiliary chunks that it does not
+recognize, without changing them, to another place or another file.
+
+A program that rewrites an SRNX file, for example to compress its
+observations better:
+
+- SHOULD copy the auxiliary chunks, including any that it does not
+  recognize, and write a new `ADIR` chunk for them.
+- MUST write a per-chunk digest only for a chunk that it creates or
+  modifies, and MUST NOT create or modify one whose format it does not
+  know.
+  It therefore cannot copy a chunk that it does not recognize to a file
+  with a different per-chunk digest.
+- MUST NOT discard data that it does not recognize without telling the
+  user.
+  This includes non-zero [padding](#srnx-chunk) in the `SRNX` chunk, and
+  chunks with an unrecognized FOURCC that `ADIR` does not list.
+  Such data might contain offsets, so it MUST NOT be copied either.
+
 ### Zero Values
 
 Generally, values that are explicitly zero in an input file SHOULD be
@@ -182,8 +223,8 @@ for Doppler measurements (especially for geostationary satellites).
 
 ### SRNX Chunk
 
-The `SRNX` payload consists of five ULEB128 values and optional padding,
-in this order:
+The `SRNX` payload consists of five or six ULEB128 values and optional
+padding, in this order:
 
 1. A major version identifier: 2 if the file contains any chunk that the
    tables [above](#srnx-fourcc-codes) mark as 2.0, or 1 otherwise.
@@ -194,8 +235,11 @@ in this order:
 1. A per-chunk digest identifier, from [below](#digest-identifiers).
 1. A file-level digest identifier.
 1. The file offset of the `SDIR` chunk, or zero if there is no such chunk.
+1. The file offset of the `ADIR` chunk, or zero if there is no such chunk.
+   This value MAY be omitted if the payload ends before it.
 1. Optional padding, which MUST be zero when writing, and MUST be ignored
    when reading.
+   ([Rewriting a file](#auxiliary-chunks) has another rule.)
 
 The per-chunk and file-level digest identifiers identify a message
 digest or checksum function.
@@ -205,10 +249,19 @@ the file-level digest.
 (The length of the file for the file-level digest should be derived from
 an external source, such as the file system that holds the SRNX file.)
 
-When creating the SRNX file, the offset of the `SDIR` chunk might be
-unknown until all the other chunks are written.
-Padding in this chunk provides for enough space to store that offset
-once it is known.
+The `ADIR` offset takes the place of what used to be padding.
+Older readers ignore it, and older writers may have left arbitrary bytes
+there.
+A reader MUST therefore treat the `ADIR` chunk as absent, rather than
+report an error, if the value is not a valid ULEB128 value within the
+payload or if there is no `ADIR` chunk at that offset.
+
+When creating the SRNX file, the offsets of the `SDIR` and `ADIR` chunks
+might be unknown until all the other chunks are written.
+Padding in this chunk provides for enough space to store those offsets
+once they are known.
+The position of the `ADIR` offset depends on the encoded length of the
+`SDIR` offset, so a writer should store both at the same time.
 
 ### RHDR Chunk
 
@@ -776,7 +829,7 @@ The extra bits are how much `v` exceeds the least value for its token.
 
 The tokens are coded with tabled asymmetric numeral systems (tANS).
 Each of the 32 token tables is a fixed part of the format, given in
-[Appendix B](#appendix-b-token-tables).
+[Appendix C](#appendix-c-token-tables).
 For each *state* from 0 to 511, a table has a token, a number of state bits
 and a base.
 
@@ -930,6 +983,206 @@ was observed during two (1+1) spans of epochs:
 - seven (6+1) epochs starting at the 14th epoch (4+1 epochs after the
   last epoch in the first span).
 
+### NAVM Chunk
+
+> **Note:** The message formats with defined layouts have been checked
+> against data from ten receivers at four stations, except that those for
+> GLONASS and BeiDou have been checked against only one receiver.
+
+The `NAVM` payload holds raw navigation messages of one format, from any
+number of satellites, as demodulated by a receiver.
+It can represent any received bits exactly, including those of messages
+that fail their parity or CRC check.
+
+A *stream* is the sequence of messages from one signal of one satellite.
+The payload consists of the following, in this order:
+
+1. The ULEB128 [message format](#appendix-b-navigation-message-formats).
+1. A list of ULEB128 [qualifiers](#qualifiers), ending with a zero.
+1. The ULEB128 [compression schema](#compression-schemas).
+1. The ULEB128 [base time](#message-times).
+1. A ULEB128 count-minus-1 of streams.
+1. That many [stream descriptions](#stream-descriptions).
+1. The [message data](#message-data), which extends to the end of the payload.
+
+A combination of satellite and signal MUST NOT be used for more than one
+stream in a `NAVM` chunk.
+
+**Note:** This chunk is defined for reference, but data collected from
+a network of receivers will be much more compact and easier to analyze
+if it is held in a special-purpose format exploiting the fact that
+receivers typically see the same message from a given satellite.
+
+#### Message times
+
+The time of a message is the nominal time at which the satellite finished
+transmitting it, including any tail bits.
+It is not the time of reception, and does not include the satellite's
+clock error.
+
+Times are counted in units of 0.1 seconds.
+The base time is the number of those units since 1980-01-06 00:00:00 in
+GPS time, without leap seconds.
+It SHOULD be the time of the earliest message in the chunk, and MUST NOT
+be later than that.
+Messages from every satellite system use this time scale.
+
+A writer whose source gives another time, such as the start of the
+message or the time of reception, MUST convert it.
+In particular, some sources give the time at which a message was decoded
+or forwarded, which can be several seconds late.
+The [encoder guidance](#encoder-guidance) describes how to correct this.
+
+#### Stream descriptions
+
+Each stream description consists of the following, in this order:
+
+1. The three-character satellite identifier, as used in RINEX.
+1. The two-character band and attribute of the signal that carried the
+   messages, as used in RINEX 3 and 4 observation codes (for example, `1C`
+   for GPS L1 C/A).
+   This is the component that has the data, even if the receiver tracks
+   another one or both: `2S` for CNAV on L2C, `5I` for CNAV on L5, F/NAV
+   and SBAS on L5, `1B` for I/NAV on E1-B, `7I` for I/NAV on E5b-I, `1D`
+   for B-CNAV1 and `5D` for B-CNAV2.
+1. A ULEB128 count-minus-1 of runs of messages.
+1. For each run, (a) the ULEB128 time from the last message of the
+   previous run to the first message of this run, and (b) the ULEB128
+   count-minus-1 of messages in the run.
+   For the first run, the time is relative to the base time instead.
+1. A ULEB128 count of receiver flag exceptions.
+1. For each exception, (a) a ULEB128 count of messages to skip since the
+   end of the previous exception (or the start of the stream), and (b) the
+   ULEB128 count-minus-1 of consecutive messages in the exception.
+
+Within a run, each message is one message duration later than the one
+before it.
+The message duration comes from the [message format](#appendix-b-navigation-message-formats).
+The times of the messages in a stream MUST NOT decrease.
+
+A new run is needed after any missing message.
+The time between two runs need not be a multiple of the message duration,
+and MAY be less than it: a receiver that has lost synchronization may
+report messages at times when none could have started.
+
+The time between two runs MAY be zero, because a receiver may report a
+false message and a correct one for the same time.
+Messages with the same time SHOULD be in the order that the receiver
+reported them.
+A reader MUST NOT assume that a stream has only one message for each time.
+
+Many receivers flag whether each message is good.
+A *receiver flag exception* is a run of messages for which that flag
+disagrees with the message's own parity or CRC check.
+All other messages have a flag that agrees with the check.
+For example, a receiver may reject a message with correct parity because
+the signal was weak.
+
+#### Qualifiers
+
+Qualifiers describe limitations of the messages in the chunk.
+They do not change how the chunk is decoded, so a reader MUST ignore any
+that it does not recognize.
+Each qualifier SHOULD be listed at most once.
+
+| Qualifier | Meaning |
+| :-------: | :------ |
+| 0 | End of list |
+| 1 | The transmitted bits were reconstructed from another representation, which may have lost information that is not in the message itself, such as the polarity of the previous message |
+| 2 | Messages that failed their parity or CRC check may have been omitted |
+| 3 | Messages that the receiver flagged as bad may have been omitted |
+| 4 | The receiver's flags are not known, so there are no receiver flag exceptions |
+| 5 and above | reserved |
+
+#### Compression schemas
+
+| Schema | Description |
+| :----: | :---------- |
+| 0 | None |
+| 1 | Zstandard, as defined in [RFC 8878](https://www.rfc-editor.org/rfc/rfc8878) |
+| 2 and above | reserved |
+
+With schema 1, the compressed data MUST be exactly one Zstandard frame,
+and:
+
+- The frame MUST NOT need a `Window_Size` greater than 8 MB
+  (8,388,608 bytes), and readers MUST support that size.
+  [RFC 9659](https://www.rfc-editor.org/rfc/rfc9659) sets the same limit
+  for HTTP.
+  In particular, `Single_Segment_Flag` MUST NOT be set if the message data
+  is longer than this.
+- The frame MUST include `Frame_Content_Size`.
+- The frame MUST NOT use a dictionary.
+- The frame SHOULD NOT include a `Content_Checksum` if the file uses
+  per-chunk digests.
+
+#### Message data
+
+Each message is first [transformed](#appendix-b-navigation-message-formats), as its message format
+specifies, and divided into one or more *parts*.
+Every message of a format has the same number of parts, of the same sizes.
+Each part is stored most significant bit first, starting at the most
+significant bit of its first byte, with zero bits added to fill its last
+byte.
+
+The message data, before compression, is the concatenation of the first
+part of every message, then the second part of every message, and so on.
+Within each of these, streams are in the order of the stream descriptions,
+and the messages of each stream are in order of time.
+
+The length of the uncompressed message data is therefore the number of
+messages times the total length of the parts of one message.
+A reader MUST report an error if the length differs from this, and SHOULD
+compare `Frame_Content_Size` with it before it allocates memory.
+
+#### Encoder guidance
+
+- Put all the messages of one format in a single `NAVM` chunk.
+  Satellites repeat much of each other's content, such as almanacs, and
+  this lets the compressor use that.
+- Store all the streams from one satellite consecutively, and order the
+  satellites by name.
+  For one day with I/NAV from both E1-B and E5b-I, which send much of the
+  same data, this made the chunk 2% smaller than storing one signal after
+  the other.
+- Order by time within a stream, as this format requires, does not need an
+  explicit list of unique messages: Zstandard represents long repeats
+  compactly.
+- Messages that fail their CRC cost much more than others.
+  For one day from one receiver, 1.8% of I/NAV pages failed, but they
+  accounted for about a fifth of the compressed size.
+  For nine other receivers, less than 0.2% failed, and omitting them hardly
+  changed the size.
+  GLONASS strings that fail matter more, because the others compress so
+  well: for that first day, 0.6% of them failed, but they accounted for
+  about half of the compressed size.
+  An encoder MAY offer to omit them, using qualifier 2.
+- If a source gives the time that a message was decoded, use the message to
+  find its nominal time.
+  A message ends at a multiple of 6 seconds for LNAV and CNAV on L5, 12
+  seconds for CNAV on L2C, and 10 seconds for F/NAV; an I/NAV page ends at
+  an odd number of seconds.
+  In GPS time, which is 14 seconds ahead of BeiDou time, a D1 subframe ends
+  2 seconds after a multiple of 6 seconds, a B-CNAV1 frame ends 14 seconds
+  after a multiple of 18 seconds from the start of the week, and a B-CNAV2
+  frame ends 2 seconds after a multiple of 3 seconds.
+  A GLONASS string ends at an even number of seconds in UTC.
+  The time of week in the message, or the preamble of an SBAS message,
+  shows how late the source's time is.
+  For example, one source that used the time at which it forwarded each
+  message gave times for CNAV on L5 that were usually 1 second late, and up
+  to 4 seconds late.
+  CNAV and SBAS messages have no tail bits, so a decoder needs symbols from
+  the next message to finish decoding one.
+  The nominal time of a message that fails its check may not be known; use
+  the best estimate, which may be the same as the time of another message.
+- An encoder that omits bad messages SHOULD use the parity or CRC check
+  to identify them, rather than the receiver's flag.
+  Receivers may flag messages that are correct.
+- Bits that a receiver's documentation says to ignore, such as those that
+  follow a message in its last word, are not always zero.
+  Do not copy them into the padding of a part.
+
 ### SDIR Chunk
 
 The `SDIR` payload consists of the file offset of the epoch chunk,
@@ -941,6 +1194,38 @@ If the `EVTF` file offset is zero, no special events are present.
 Each satellite directory entry contains the three-character satellite
 identifier as used in RINEX, followed by the file offset of the
 satellite's `SATE` chunk.
+
+### ADIR Chunk
+
+The `ADIR` payload is a sequence of entries, one for each
+[auxiliary chunk](#auxiliary-chunks) other than `ADIR` itself, each
+consisting of:
+
+1. The four-byte FOURCC of the chunk.
+1. A ULEB128 key, whose meaning depends on the FOURCC.
+1. The SLEB128 offset of the chunk's FOURCC, relative to the start of the
+   `ADIR` chunk's FOURCC.
+
+The key lets a reader choose the chunks that it wants without reading the
+others.
+
+| FOURCC | Key |
+| :----: | :-- |
+| `NAVM` | The [message format](#appendix-b-navigation-message-formats) |
+
+A definition of an auxiliary chunk MUST say what its key means; the key
+is zero if there is nothing for it to distinguish.
+
+Entries MAY appear in any order, and MAY have the same FOURCC and key as
+other entries.
+For example, a file can have two `NAVM` chunks for one message format if
+different qualifiers apply to their messages.
+A reader MUST ignore entries with a FOURCC or key that it does not
+recognize.
+The chunk at the given offset MUST have the FOURCC in the entry.
+
+The `ADIR` chunk SHOULD be the last chunk in the file, just after `SDIR`,
+so that both directories can be read together.
 
 ## Digest Identifiers
 
@@ -1057,7 +1342,7 @@ Writers MUST NOT write such files, and readers MAY accept them.
 
 Some drafts also had `RHDZ` and `SAT2` chunks, other features of `SOC2`
 chunks (more encoding schemas, and predictor kinds 3 and 4), another
-format for `RCLK` columns, and other [token tables](#appendix-b-token-tables).
+format for `RCLK` columns, and other [token tables](#appendix-c-token-tables).
 These were never part of a final revision, and are not described here.
 A reader that does not support `RHDZ` or `SAT2` SHOULD report an error for a
 file that has one, rather than ignore it like other unrecognized chunks,
@@ -1264,7 +1549,380 @@ values that would not fill an 8-element block (including at the end of the
 sequence), use zero-value (`0xFE`) or SLEB128-value (`0xFF`) blocks
 instead.
 
-## Appendix B: Token Tables
+## Appendix B: Navigation Message Formats
+
+| Format | Messages | Duration | Bits | Parts (bytes) |
+| :----: | :------- | :------: | :--: | :-----------: |
+| 0 | reserved | | | |
+| 1 | [LNAV](#format-1-lnav) (GPS, QZSS) | 6 s | 300 | 38 |
+| 2 | [CNAV on L2C](#formats-2-and-3-cnav-on-l2c-and-l5) (GPS, QZSS) | 12 s | 300 | 38 |
+| 3 | [CNAV on L5](#formats-2-and-3-cnav-on-l2c-and-l5) (GPS, QZSS) | 6 s | 300 | 38 |
+| 4 | CNAV-2 | | | |
+| 5 | [Galileo F/NAV](#format-5-galileo-fnav) | 10 s | 238 | 30 |
+| 6 | [Galileo I/NAV](#format-6-galileo-inav) | 2 s | 228 | 20, 9 |
+| 7 | Galileo C/NAV | | | |
+| 8 | [SBAS on L1](#formats-8-and-9-sbas-on-l1-and-l5) | 1 s | 250 | 32 |
+| 9 | [SBAS on L5](#formats-8-and-9-sbas-on-l1-and-l5) | 1 s | 250 | 32 |
+| 10 | [GLONASS strings on L1 and L2](#format-10-glonass-strings-on-l1-and-l2) | 2 s | 85 | 11 |
+| 11 | [BeiDou D1](#format-11-beidou-d1) | 6 s | 300 | 38 |
+| 12 | BeiDou D2 | | | |
+| 13 | [BeiDou B-CNAV1](#format-13-beidou-b-cnav1) | 18 s | 878 | 77, 33 |
+| 14 | [BeiDou B-CNAV2](#format-14-beidou-b-cnav2) | 3 s | 288 | 36 |
+| 15 | BeiDou B-CNAV3 | | | |
+| 16 and above | reserved | | | |
+
+Formats without a duration are reserved for the messages shown, but their
+layouts are not yet defined, so they MUST NOT be used.
+
+In every format:
+
+- Bits are those obtained after any deinterleaving and forward error
+  correction, in order of transmission.
+  Parity symbols of a block code that is used for forward error correction,
+  such as LDPC, are not stored.
+  If a message was not decoded correctly, they cannot be recovered.
+- Synchronization patterns and tail bits are not stored, except where a
+  synchronization pattern is part of the message, such as the preambles of
+  LNAV, CNAV, SBAS and BeiDou D1 messages.
+  Tail bits are always zero in a message that was received correctly.
+- Parity and CRC bits are stored in transformed form.
+
+The transforms replace bits that a reader can predict with the
+exclusive-or (XOR) of the received and predicted bits.
+These are all zero for nearly every message, which makes repeated messages
+identical and so easy to compress.
+Each transform can be reversed exactly, whether or not the message was
+received correctly.
+
+In the descriptions below, `T` is the time of the message in whole
+seconds since the base of the time scale (the number of 0.1-second units
+divided by 10, rounded down).
+Bits of messages other than LNAV are numbered from zero, in the order that
+they are stored before the transform.
+Numeric fields are most significant bit first.
+
+### Format 1: LNAV
+
+A message is one subframe: ten words of 30 bits, `D1` through `D30`, as
+transmitted and in the sense of IS-GPS-200, Table 20-XIV.
+Word 2 is the handover word (HOW).
+
+The words are transformed in order.
+For each word, let `D29*` and `D30*` be the last two bits, as received, of
+the word before it in the same subframe; for word 1, both are zero.
+Then:
+
+1. The source data bits are `d[i] = D[i] XOR D30*`, for `i` from 1 to 24.
+1. The stored parity bits are `D25` through `D30`, each XORed with the
+   value that the parity equations in Table 20-XIV give for it from `d[1]`
+   through `d[24]`, `D29*` and `D30*`.
+1. The stored data bits are `d[1]` through `d[24]`, except in word 2:
+   - `d[1]` through `d[17]` are XORed with the predicted time-of-week
+     count, `floor(T / 6) mod 100800`.
+   - `d[23]` and `d[24]` are XORed with the values that would make the
+     parity equations give zero for `D29` and `D30`, given `D29*`, `D30*`
+     and the received `d[1]` through `d[22]`.
+
+Each word is stored as its 24 data bits followed by its six parity bits.
+The message has one part, consisting of the ten words in order.
+
+The message passes its parity check if all 60 stored parity bits are zero.
+
+A writer whose source gives the source data bits, or parity bits that have
+been XORed with `D30*`, MUST convert them to `D1` through `D30` before
+applying the transform (or do the equivalent) and SHOULD use qualifier 1.
+It uses zero for the `D30*` of word 1 if that is not known.
+
+### Formats 2 and 3: CNAV on L2C and L5
+
+A message is as defined in IS-GPS-200 for L2C and IS-GPS-705 for L5.
+The two signals use the same layout, but L2C takes twice as long to send
+a message:
+
+| Bits | Contents |
+| :--: | :------- |
+| 0-7 | Preamble |
+| 8-13 | PRN |
+| 14-19 | Message type |
+| 20-36 | Message time-of-week (TOW) count |
+| 37 | Alert flag |
+| 38-275 | Navigation data |
+| 276-299 | CRC |
+
+It is transformed as follows:
+
+1. The CRC bits are XORed with the [CRC](#crc) computed from bits 0
+   through 275, as received.
+1. Bits 20 through 36 are XORed with the predicted TOW count,
+   `floor(T / 6) mod 100800`.
+
+To reverse the transform, apply the second step before the first.
+The message has one part, consisting of all 300 bits.
+The message passes its CRC check if all 24 stored CRC bits are zero.
+
+### Format 5: Galileo F/NAV
+
+A message is one page without its synchronization pattern and tail:
+
+| Bits | Contents |
+| :--: | :------- |
+| 0-5 | Page type |
+| 6-213 | Navigation data |
+| 214-237 | CRC |
+
+It is transformed as follows:
+
+1. The CRC bits are XORed with the [CRC](#crc) computed from bits 0
+   through 213, as received.
+1. If the page type is in the following table, the bits shown are XORed
+   with the predicted time of week, `(T - 10) mod 604800`, as a 20-bit
+   number.
+
+   | Page type | Bits |
+   | :-------: | :--: |
+   | 1 | 167-186 |
+   | 2 | 194-213 |
+   | 3 | 186-205 |
+   | 4 | 189-208 |
+
+To reverse the transform, apply the second step before the first.
+The message has one part, consisting of all 238 bits.
+The message passes its CRC check if all 24 stored CRC bits are zero.
+
+### Format 6: Galileo I/NAV
+
+A message is one nominal or alert page, which is a pair of half-pages: the
+even one followed by the odd one, each without its synchronization pattern
+and tail.
+In a nominal page:
+
+| Bits | Contents |
+| :--: | :------- |
+| 0-1 | Even/odd and page type bits of the even half-page |
+| 2-113 | First 112 bits of the navigation word; bits 2-7 are the word type |
+| 114-115 | Even/odd and page type bits of the odd half-page |
+| 116-131 | Last 16 bits of the navigation word |
+| 132-195 | On E1-B: OSNMA (40 bits), SAR (22 bits) and spare (2 bits); on E5b-I: reserved |
+| 196-219 | CRC |
+| 220-227 | On E1-B: secondary synchronization pattern (SSP); on E5b-I: reserved |
+
+It is transformed as follows:
+
+1. The CRC bits are XORed with the [CRC](#crc) computed from bits 0
+   through 195, as received.
+1. If the value of bits 2 through 7 is in the following table, the bits
+   shown are XORed with the predicted time of week,
+   `(T - 2) mod 604800`, as a 20-bit number.
+   This applies to every message, whatever the values of its other bits.
+
+   | Bits 2-7 | Bits |
+   | :------: | :--: |
+   | 0 | 110-113, then 116-131 |
+   | 5 | 87-106 |
+   | 6 | 107-113, then 116-128 |
+
+To reverse the transform, apply the second step before the first.
+
+The message has two parts, because the OSNMA, SAR and SSP bits change even
+when the navigation word repeats:
+
+1. Bits 0 through 131, then bits 196 through 219 (156 bits in 20 bytes).
+1. Bits 132 through 195, then bits 220 through 227 (72 bits in 9 bytes).
+
+The message passes its CRC check if all 24 stored CRC bits are zero.
+
+If the two half-pages were received on different signals, the message
+belongs to the stream for E1-B.
+A writer MAY omit such messages.
+
+### Formats 8 and 9: SBAS on L1 and L5
+
+A message is one 250-bit block:
+
+| Contents | Bits on L1 | Bits on L5 |
+| :------- | :--------: | :--------: |
+| Preamble | 0-7 | 0-3 |
+| Message type | 8-13 | 4-9 |
+| Data | 14-225 | 10-225 |
+| CRC | 226-249 | 226-249 |
+
+It is transformed as follows:
+
+1. The CRC bits are XORed with the [CRC](#crc) computed from bits 0
+   through 225, as received.
+1. The preamble is XORed with the predicted preamble, which depends on the
+   time:
+
+   | Format | Index | Preambles, from index 0 (hexadecimal) |
+   | :----: | :---: | :------------------------------------ |
+   | 8 | `T mod 3` | `C6`, `53`, `9A` |
+   | 9 | `T mod 6` | `A`, `5`, `C`, `6`, `9`, `3` |
+
+To reverse the transform, apply the second step before the first.
+The message has one part, consisting of all 250 bits.
+The message passes its CRC check if all 24 stored CRC bits are zero.
+
+### Format 10: GLONASS strings on L1 and L2
+
+A message is one string of the L1OF or L2OF signal, after removal of the
+meander and relative coding, and without the time mark.
+Its time is the end of the time mark.
+
+The GLONASS interface control document (ICD) numbers the bits of a string
+from 85, which is sent first, to 1.
+Bit `b` of this format is bit `85 - b` in the ICD:
+
+| Bits | ICD bits | Contents |
+| :--: | :------: | :------- |
+| 0 | 85 | Idle bit, which is zero |
+| 1-4 | 84-81 | String number |
+| 5-76 | 80-9 | Navigation data |
+| 77 | 8 | Overall parity |
+| 78-84 | 7-1 | Hamming code check bits |
+
+The check bits are predicted from bits 0 through 76:
+
+1. Give each of these bits a position.
+   Starting from bit 76 and going back to bit 0, the positions are the
+   integers from 3 that are not powers of two: 3, 5, 6, 7, 9, and so on up
+   to 84.
+1. The predicted Hamming code, as a 7-bit number in bits 78 through 84, is
+   the XOR of the positions of the bits that are one.
+1. The predicted overall parity is the XOR of bits 0 through 76 and the
+   seven bits of the *predicted* Hamming code.
+
+The message is transformed as follows:
+
+1. Bits 77 through 84 are XORed with their predictions.
+1. If the string number is 1, bits 9 through 20 (`tk`, the time when the
+   frame started) are XORed with a prediction made from
+   `N = floor((T + 10795) / 30) mod 2880`:
+
+   | Bits | Prediction |
+   | :--: | :--------: |
+   | 9-13 | `floor(N / 120)` |
+   | 14-19 | `floor(N / 2) mod 60` |
+   | 20 | `N mod 2` |
+
+To reverse the transform, apply the second step before the first.
+The message has one part, consisting of all 85 bits.
+The message passes its check if all eight stored check bits are zero.
+
+GLONASS time is three hours ahead of UTC, so the exact start of the frame
+depends on the number of leap seconds.
+The constant 10795 rounds to the nearest frame instead, which gives the
+right prediction for any number of leap seconds from 3 to 32.
+
+A satellite identifier has the satellite's slot number, but a receiver may
+know only its frequency channel.
+A writer can find the slot in ICD bits 15 through 11 (`n`) of string 4.
+
+### Format 11: BeiDou D1
+
+A message is one subframe from a B1I, B2I or B3I signal: ten words of 30
+bits, after deinterleaving but including the parity bits.
+Geostationary satellites send D2 messages instead, which are not covered by
+this format.
+
+Word 1 consists of 15 bits without parity, then 11 data bits and their 4
+parity bits.
+Each other word consists of 22 data bits, then the 4 parity bits for the
+first 11 of them, then the 4 parity bits for the last 11.
+
+| Bits | Contents |
+| :--: | :------- |
+| 0-10 | Preamble |
+| 11-14 | Reserved |
+| 15-17 | Subframe number |
+| 18-25 | Seconds of week (SOW), most significant 8 bits |
+| 26-29 | Parity of bits 15-25 |
+| 30-41 | SOW, least significant 12 bits |
+| 42-51 | Navigation data |
+| 52-55 | Parity of bits 30-40 |
+| 56-59 | Parity of bits 41-51 |
+| 60-299 | Words 3 to 10 |
+
+It is transformed as follows:
+
+1. Each group of 4 parity bits is XORed with the parity computed from its
+   11 data bits, as received, with the BCH(15,11) code whose generator
+   polynomial is `x^4 + x + 1`.
+   This is the remainder when the data bits, followed by four zeros, are
+   divided by the generator.
+1. The SOW is XORed with its prediction, `(T - 20) mod 604800`, as a
+   20-bit number.
+   BeiDou time is 14 seconds behind GPS time, and the SOW is for the start
+   of the subframe.
+
+To reverse the transform, apply the second step before the first.
+The message has one part, consisting of all 300 bits.
+The message passes its parity check if all 76 stored parity bits are zero.
+
+### Format 13: BeiDou B-CNAV1
+
+A message is one frame from the data component of B1C, without its parity
+symbols:
+
+| Bits | Contents |
+| :--: | :------- |
+| 0-5 | PRN, from subframe 1 |
+| 6-13 | Seconds of hour (SOH), from subframe 1, in units of 18 seconds |
+| 14-589 | Subframe 2 data; bits 14-26 are the week number and bits 27-34 are the hour of week (HOW) |
+| 590-613 | Subframe 2 CRC |
+| 614-853 | Subframe 3 data; bits 614-619 are the page type |
+| 854-877 | Subframe 3 CRC |
+
+It is transformed as follows, with `S = (T - 32) mod 604800` as the start
+of the frame in BeiDou time:
+
+1. Bits 590 through 613 are XORed with the [CRC](#crc) computed from
+   bits 14 through 589, as received.
+1. Bits 854 through 877 are XORed with the [CRC](#crc) computed from
+   bits 614 through 853, as received.
+1. The SOH is XORed with `floor((S mod 3600) / 18)`.
+1. The HOW is XORed with `floor(S / 3600)`.
+
+To reverse the transform, apply the last two steps before the first two.
+
+The message has two parts, because subframe 2 repeats more often than
+subframe 3:
+
+1. Bits 0 through 613 (614 bits in 77 bytes).
+1. Bits 614 through 877 (264 bits in 33 bytes).
+
+The message passes its CRC check if all 48 stored CRC bits are zero.
+That does not cover bits 0 through 13.
+
+### Format 14: BeiDou B-CNAV2
+
+A message is one frame from the data component of B2a, without its parity
+symbols:
+
+| Bits | Contents |
+| :--: | :------- |
+| 0-5 | PRN |
+| 6-11 | Message type |
+| 12-29 | Seconds of week (SOW), in units of 3 seconds |
+| 30-263 | Navigation data |
+| 264-287 | CRC |
+
+It is transformed as follows:
+
+1. The CRC bits are XORed with the [CRC](#crc) computed from bits 0
+   through 263, as received.
+1. The SOW is XORed with its prediction,
+   `floor(((T - 17) mod 604800) / 3)`.
+
+To reverse the transform, apply the second step before the first.
+The message has one part, consisting of all 288 bits.
+The message passes its CRC check if all 24 stored CRC bits are zero.
+
+### CRC
+
+The CRC in formats 2, 3, 5, 6, 8, 9, 13 and 14 is the 24-bit CRC known as CRC-24Q,
+with the generator polynomial `0x1864CFB` and an initial value of zero.
+
+## Appendix C: Token Tables
 
 This appendix defines the token tables that [`SOC3`](#tokens) uses.
 The following table lists how many of the 512 states each token has, by

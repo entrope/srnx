@@ -4015,7 +4015,8 @@ static size_t write_srnx_header(struct mmbuf *mm, int major, int minor)
 
     /* Build payload into a fixed-size buffer.
      * Fields: major=<major>, minor=<minor>, chunk_digest=<g_chunk_digest_id>,
-     * file_digest=<g_file_digest_id>, sdir_offset=0 (patched later), padding.
+     * file_digest=<g_file_digest_id>, sdir_offset=0 and adir_offset=0
+     * (patched later), padding.
      */
     wbuf_init(&tmp);
     wbuf_uleb128(&tmp, (uint64_t)major); /* 2 with EPO2, else 1 */
@@ -4101,26 +4102,74 @@ static size_t write_sdir_chunk(struct mmbuf *mm, size_t epoc_offset,
     return offset;
 }
 
-/* ---- Patch SRNX header with SDIR offset ---- */
+/* ---- Write auxiliary chunks ---- */
 
-static void patch_srnx_sdir(struct mmbuf *mm, size_t sdir_field_offset,
-    size_t sdir_offset)
+/** aux_chunk is an auxiliary chunk to write. */
+struct aux_chunk
 {
-    unsigned char buf[10];
-    int len = 0;
-    uint64_t val = sdir_offset;
+    char fourcc[5];
+    int whole;          /* nonzero if data is a whole chunk with its digest */
+    uint64_t key;       /* for the ADIR entry */
+    const char *data;   /* payload, or the whole chunk */
+    size_t len;
+};
+
+/** Writes auxiliary chunks, setting \a offset[ii] to the offset of each. */
+static void write_aux_chunks(struct mmbuf *mm, const struct aux_chunk *aux,
+    int n_aux, size_t *offset)
+{
+    int ii;
+
+    for (ii = 0; ii < n_aux; ++ii)
+    {
+        offset[ii] = mm->used;
+        if (aux[ii].whole)
+            mm_append(mm, aux[ii].data, aux[ii].len);
+        else
+            write_chunk(mm, aux[ii].fourcc, aux[ii].data, aux[ii].len);
+    }
+}
+
+/** Writes an ADIR chunk for the chunks from write_aux_chunks().
+ * \returns The offset of the ADIR chunk, or 0 if there are no others.
+ */
+static size_t write_adir_chunk(struct mmbuf *mm, const struct aux_chunk *aux,
+    int n_aux, const size_t *offset)
+{
+    struct wbuf payload;
+    size_t adir_offset = mm->used;
+    int ii;
+
+    if (n_aux <= 0)
+        return 0;
+    wbuf_init(&payload);
+    for (ii = 0; ii < n_aux; ++ii)
+    {
+        wbuf_append(&payload, aux[ii].fourcc, 4);
+        wbuf_uleb128(&payload, aux[ii].key);
+        wbuf_sleb128(&payload, (int64_t)offset[ii] - (int64_t)adir_offset);
+    }
+    write_chunk(mm, "ADIR", payload.data, payload.used);
+    wbuf_free(&payload);
+    return adir_offset;
+}
+
+/* ---- Patch SRNX header with SDIR and ADIR offsets ---- */
+
+static void patch_srnx_offsets(struct mmbuf *mm, size_t sdir_field_offset,
+    size_t sdir_offset, size_t adir_offset)
+{
+    struct wbuf buf;
     int dig_len;
 
-    /* Encode ULEB128 into buf. */
-    do {
-        unsigned char ch = val & 127;
-        val >>= 7;
-        if (val)
-            ch |= 128;
-        buf[len++] = ch;
-    } while (val);
-
-    memcpy(mm->data + sdir_field_offset, buf, len);
+    /* The ADIR field follows SDIR, so its position depends on SDIR's. */
+    wbuf_init(&buf);
+    wbuf_uleb128(&buf, sdir_offset);
+    wbuf_uleb128(&buf, adir_offset);
+    if (sdir_field_offset + buf.used > 5 + SRNX_PAYLOAD_SIZE)
+        fail_and_exit("Output too large for the offsets in the SRNX chunk");
+    memcpy(mm->data + sdir_field_offset, buf.data, buf.used);
+    wbuf_free(&buf);
 
     /* Recompute the SRNX chunk digest over FOURCC + ULEB128(16) + payload.
      * The SRNX chunk always starts at file offset 0, with a 5-byte header
@@ -4204,6 +4253,93 @@ static int srnx_already_current(int major, int minor)
     return 1;
 }
 
+/** aux_list owns a list of auxiliary chunks and their data. */
+struct aux_list
+{
+    struct aux_chunk *chunk;
+    int used;
+};
+
+static void free_aux_list(struct aux_list *aux)
+{
+    int ii;
+
+    for (ii = 0; ii < aux->used; ++ii)
+        free((char *)aux->chunk[ii].data);
+    free(aux->chunk);
+    aux->chunk = NULL;
+    aux->used = 0;
+}
+
+/** Copies the auxiliary chunks of an SRNX input into \a list.
+ *
+ * A chunk keeps its digest, and so is copied whole, unless the output
+ * uses a different digest.  Then only a chunk whose format this program
+ * knows can be copied.
+ *
+ * \param[in] input_name Input name, or "-" for stdin.
+ * \param[in] input Stream with the (decompressed) input.
+ * \param[in] decompressed Nonzero if the named file is compressed.
+ * \param[out] list Receives the chunks, if the input is SRNX.
+ * \returns Zero on success.  If the input has something that would be
+ *   lost, returns -1 after reporting it.
+ */
+static int load_aux_chunks(const char input_name[],
+    const struct rinex_stream *input, int decompressed, struct aux_list *list)
+{
+    struct srnx_reader *srnx = NULL;
+    struct srnx_aux aux;
+    const char *err = NULL;
+    int major, minor, res;
+
+    if (srnx_peek_version(input->buffer, input->size, &major, &minor))
+        return 0;
+    res = open_srnx_input(input_name, input, decompressed, &srnx);
+    if (!res)
+        err = srnx_unaccounted(srnx);
+
+    while (!res && !err && !(res = srnx_get_aux(srnx, list->used, &aux)))
+    {
+        struct aux_chunk *chunk;
+        char *data;
+
+        chunk = realloc(list->chunk, (size_t)(list->used + 1) * sizeof *chunk);
+        if (!chunk)
+            fail_and_exit("Out of memory");
+        list->chunk = chunk;
+        chunk += list->used;
+        memcpy(chunk->fourcc, aux.fourcc, sizeof chunk->fourcc);
+        chunk->key = aux.key;
+        chunk->whole = aux.digest == g_chunk_digest_id;
+        chunk->len = chunk->whole ? aux.chunk_len : aux.payload_len;
+        if (!chunk->whole && strcmp(aux.fourcc, "NAVM") != 0)
+        {
+            fprintf(stderr, "%s: unable to change the digest of a %s chunk;"
+                " use --chunk-digest=%d\n", input_name, aux.fourcc,
+                aux.digest);
+            srnx_close(srnx);
+            return -1;
+        }
+        data = malloc(chunk->len ? chunk->len : 1);
+        if (!data)
+            fail_and_exit("Out of memory");
+        memcpy(data, chunk->whole ? aux.chunk : aux.payload, chunk->len);
+        chunk->data = data;
+        ++list->used;
+    }
+    if (!err && res != SRNX_NO_CHUNK)
+    {
+        err = srnx ? srnx_error(srnx) : NULL;
+        if (!err)
+            err = "bad auxiliary chunk";
+    }
+    if (err)
+        fprintf(stderr, "%s: not re-encoding, because this would lose data:"
+            " %s\n", input_name, err);
+    srnx_close(srnx);
+    return err ? -1 : 0;
+}
+
 /** Reports that SRNX input is current, and returns the exit status. */
 static int report_current(const char input_name[], int major, int minor)
 {
@@ -4213,16 +4349,17 @@ static int report_current(const char input_name[], int major, int minor)
     return EXIT_ALREADY_CURRENT;
 }
 
-/** Loads \a input_name ("-" for stdin) into \a data, unless it is SRNX
- * that should not be re-encoded.  The SRNX version is read from the
- * start of the (decompressed) input, before decoding, so versions that
- * this library cannot decode are recognized too.  See load_epochs() about
- * flag-1 epochs.
+/** Loads \a input_name ("-" for stdin) into \a data, and any auxiliary
+ * chunks into \a aux, unless it is SRNX that should not be re-encoded.
+ * The SRNX version is read from the start of the (decompressed) input,
+ * before decoding, so versions that this library cannot decode are
+ * recognized too.  See load_epochs() about flag-1 epochs.
  *
  * \returns Zero on success, EXIT_ALREADY_CURRENT if the input is SRNX
  *   that should not be re-encoded, or EXIT_FAILURE on error.
  */
-static int load_input(const char input_name[], struct rinex_data *data)
+static int load_input(const char input_name[], struct rinex_data *data,
+    struct aux_list *aux)
 {
     struct input_file in;
     const char *err;
@@ -4290,6 +4427,12 @@ static int load_input(const char input_name[], struct rinex_data *data)
         status = report_current(input_name, in.major, in.minor);
         goto out;
     }
+    if (load_aux_chunks(input_name, in.input, in.decomp != NULL, aux))
+    {
+        free_rinex_data(data);
+        status = EXIT_FAILURE;
+        goto out;
+    }
 
 out:
     if (err)
@@ -4324,18 +4467,20 @@ static int find_late_epoch(const struct rinex_data *data)
 /** Converts \a data, loaded from \a input_name by load_input(), to SRNX
  * in \a output_name, and frees it.
  *
- * \a output_name must not exist yet.
+ * \a output_name must not exist yet.  This also writes the \a n_aux
+ * auxiliary chunks \a aux[].
  *
  * \returns Zero on success, or EXIT_FAILURE on error.
  */
 static int rnx2srnx(const char input_name[], struct rinex_data *p_data,
-    const char output_name[])
+    const char output_name[], const struct aux_chunk *aux, int n_aux)
 {
     struct rinex_data data = *p_data;
     struct mmbuf mm = { NULL, 0, 0 };
     struct rnx2srnx_scratch scratch;
     int fd;
     size_t sdir_field_offset, epoc_offset, evtf_offset, sdir_offset;
+    size_t adir_offset, *aux_offset = NULL;
     struct sdir_entry *sdir_entries = NULL;
     struct sv_plan *sv_plans = NULL;
     signed char glo_chan[100];
@@ -4498,14 +4643,25 @@ static int rnx2srnx(const char input_name[], struct rinex_data *p_data,
         }
     }
 
-    /* 7. Write SDIR chunk. */
+    /* 7. Write auxiliary chunks, if any. */
+    aux_offset = calloc((size_t)n_aux + 1, sizeof *aux_offset);
+    if (!aux_offset)
+    {
+        fprintf(stderr, "Out of memory\n");
+        status = 1; goto done;
+    }
+    write_aux_chunks(&mm, aux, n_aux, aux_offset);
+
+    /* 8. Write SDIR chunk, then ADIR chunk, if needed. */
     sdir_offset = write_sdir_chunk(&mm, epoc_offset, evtf_offset,
         sdir_entries, n_sdir);
 
-    /* 8. Patch SRNX header with SDIR offset. */
-    patch_srnx_sdir(&mm, sdir_field_offset, sdir_offset);
+    adir_offset = write_adir_chunk(&mm, aux, n_aux, aux_offset);
 
-    /* 9. Compute and append the file-level digest, if enabled. */
+    /* 9. Patch SRNX header with SDIR and ADIR offsets. */
+    patch_srnx_offsets(&mm, sdir_field_offset, sdir_offset, adir_offset);
+
+    /* 10. Compute and append the file-level digest, if enabled. */
     append_file_digest(&mm);
 
 done:
@@ -4528,6 +4684,7 @@ done:
             unlink(output_name);
     }
     free(mm.data);
+    free(aux_offset);
     free(sdir_entries);
     free_sv_plans(sv_plans, n_plans);
     scratch_free(&scratch);
@@ -4625,6 +4782,7 @@ int main(int argc, char *argv[])
     const char *output_arg = NULL;
     char *output_name;
     struct rinex_data data;
+    struct aux_list aux = { NULL, 0 };
     struct stat out_st;
     size_t name_len;
     int ii, res, do_check = 0, opts_done = 0;
@@ -4746,14 +4904,16 @@ int main(int argc, char *argv[])
 
     /* Load the input before creating the output, so that SRNX input that
      * is already current is skipped without creating anything. */
-    res = load_input(input_name, &data);
+    res = load_input(input_name, &data, &aux);
     if (res)
     {
+        free_aux_list(&aux);
         free(output_name);
         return res;
     }
 
-    res = rnx2srnx(input_name, &data, output_name);
+    res = rnx2srnx(input_name, &data, output_name, aux.chunk, aux.used);
+    free_aux_list(&aux);
     if (res == 0 && do_check && strcmp(input_name, "-") != 0
         && run_check(input_name, output_name))
         res = EXIT_FAILURE;

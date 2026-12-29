@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT-Modern-Variant
  */
 
+#include "rinex/srnx_nav.h"
 #include "rinex/digest.h"
 #include "rinex/rnx_priv.h"
 
@@ -222,6 +223,37 @@ typedef struct {
     /* sleb_run_hist[n] = count of 0xFF blocks with run length n (1..128, >128). */
     uint64_t    sleb_run_hist[130]; /* index 0 unused; index 129 = ">128" */
 } file_stats_t;
+
+/** Summarizes a NAVM chunk. */
+static void print_nav(int64_t offset, const char *payload, uint64_t len)
+{
+    struct srnx_nav nav;
+    const char *err;
+    size_t ii, streams = 0, failed = 0, flagged = 0;
+
+    err = srnx_nav_decode(&nav, payload, len);
+    if (err)
+    {
+        printf("NAVM: %" PRId64 " offset, %" PRIu64 " bytes: %s\n",
+            offset, len, err);
+        return;
+    }
+    for (ii = 0; ii < nav.n_msgs; ++ii)
+    {
+        const struct srnx_nav_msg *msg = &nav.msg[ii];
+        streams += !ii || strcmp(msg->sv, msg[-1].sv)
+            || strcmp(msg->sig, msg[-1].sig);
+        failed += !msg->check_ok;
+        flagged += !msg->rx_ok;
+    }
+    printf("NAVM: %" PRId64 " offset, %" PRIu64 " bytes, format %d,"
+        " %zu messages in %zu streams, %zu failed their check",
+        offset, len, (int)nav.format, nav.n_msgs, streams, failed);
+    if (!(nav.qualifiers & SRNX_NAV_FLAGS_UNKNOWN))
+        printf(", %zu flagged by receiver", flagged);
+    printf("\n");
+    srnx_nav_free(&nav);
+}
 
 /** Counts the modes and schema of a SOC2 chunk, or a SOC3 chunk if \a soc3,
  * with the payload \a rptr to \a end, but does not walk its blocks.
@@ -512,6 +544,11 @@ static void scan_file(const char *filename, file_stats_t *stats)
                 printf("SDIR: %" PRId64 " offset, %d satellites\n",
                     offset, n_sat);
         }
+        else if (memcmp(fourcc, "ADIR", 4) == 0)
+            printf("%.4s: %" PRId64 " offset, %" PRIu64 " bytes\n",
+                fourcc, offset, plen);
+        else if (memcmp(fourcc, "NAVM", 4) == 0)
+            print_nav(offset, rptr, plen);
         else if (memcmp(fourcc, "EVTF", 4) == 0)
             stats->evtf_count++;
         else if (memcmp(fourcc, "SATE", 4) == 0)
