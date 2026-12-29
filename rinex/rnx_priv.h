@@ -838,6 +838,27 @@ int srnx_open_buffer(
     int flags
 );
 
+/** Decodes the payload of an EPOC or EPO2 chunk, without reading anything
+ * outside it.
+ *
+ * \param[in,out] srnx Receives any error message.  It need not have a file
+ *   open (see srnx_reset()).
+ * \param[in] payload Start of the payload.
+ * \param[in] end End of the payload.
+ * \param[in] epo2 Nonzero for EPO2, zero for EPOC.
+ * \param[in,out] p_epoch As for srnx_get_epochs().
+ * \param[out] p_epochs_len As for srnx_get_epochs().
+ * \returns Zero on success, else a positive errno or negative srnx_errno.
+ */
+int srnx_decode_epochs(
+    struct srnx_reader *srnx,
+    const char *payload,
+    const char *end,
+    int epo2,
+    struct rinex_epoch **p_epoch,
+    size_t *p_epochs_len
+);
+
 /** Parses the epoch-presence run-length encoding out of the SATE chunk
  * for satellite \a name, without allocating a rinex_satellite_data.
  *

@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,77 +21,118 @@
 # define O_CLOEXEC 0
 #endif
 
-static uint64_t read_uleb128(const char **p)
+/** Reads a ULEB128 value that must end before \a end into \a *value.
+ * Returns zero on success, or -1 if it does not end there or does not fit
+ * in 64 bits. */
+static int next_uleb128(const char **p, const char *end, uint64_t *value)
 {
     uint64_t result = 0;
-    int shift = 0;
-    unsigned char byte;
-    do {
-        byte = **(unsigned char **)p;
-        (*p)++;
-        result |= (uint64_t)(byte & 0x7F) << shift;
-        shift += 7;
-    } while (byte & 0x80);
-    return result;
-}
+    int shift;
 
-static int64_t read_sleb128(const char **p)
-{
-    uint64_t ul = read_uleb128(p);
-    return (int64_t)(ul >> 1) ^ -(int64_t)(ul & 1);
-}
-
-/** Find the next chunk at or after offset.
- * Returns the file offset of the chunk, or -1 if none can be found.
- * Sets *p_fourcc, *p_len on success.
- */
-static int64_t find_next_chunk(
-    const char *data, uint64_t limit, int64_t offset,
-    const char **p_fourcc, uint64_t *p_len, int digest_length)
-{
-    while (offset >= 0 && (uint64_t)(offset + 4) <= limit)
+    for (shift = 0; shift < 64 && *p < end; shift += 7)
     {
-        const char *rptr = data + offset + 4;
-        uint64_t len;
-
-        /* Need at least 4 (FOURCC) + 1 (min ULEB128 length) bytes. */
-        if ((uint64_t)(offset + 5) > limit)
+        unsigned char byte = (unsigned char)*(*p)++;
+        if (shift == 63 && byte > 1)
             return -1;
-
-        len = read_uleb128(&rptr);
-
-        /* Validate that payload + digest fits in file. */
-        int64_t payload_start = (int64_t)(rptr - data);
-        int64_t chunk_end = payload_start + (int64_t)len + digest_length;
-        if (chunk_end < 0 || (uint64_t)chunk_end > limit)
+        result |= (uint64_t)(byte & 0x7F) << shift;
+        if (!(byte & 0x80))
         {
-            printf("  WARNING: chunk at offset %" PRId64
-                " (%.4s) would extend past end of file\n",
-                offset, data + offset);
-            return -1;
+            *value = result;
+            return 0;
         }
-
-        *p_fourcc = data + offset;
-        *p_len = len;
-        return offset;
     }
     return -1;
 }
 
-/** Prints the epoch count and first span of an EPOC chunk, or of an EPO2
- * chunk (with times in picoseconds rather than 1e-7 s) if \a epo2.
+/** Skips \a count ULEB128 or SLEB128 values that must end before \a end.
+ * Returns zero on success, or -1 as for next_uleb128(). */
+static int skip_leb128(const char **p, const char *end, uint64_t count)
+{
+    uint64_t value;
+
+    for (; count > 0; --count)
+    {
+        if (next_uleb128(p, end, &value))
+            return -1;
+    }
+    return 0;
+}
+
+/** Skips \a count bytes.  Returns zero, or -1 if \a end comes first. */
+static int skip_bytes(const char **p, const char *end, uint64_t count)
+{
+    if (count > (uint64_t)(end - *p))
+        return -1;
+    *p += count;
+    return 0;
+}
+
+/** Skips a ULEB128 length and that many bytes.  Returns zero, or -1 if
+ * they do not end by \a end. */
+static int skip_sized(const char **p, const char *end)
+{
+    uint64_t length;
+
+    return next_uleb128(p, end, &length) || skip_bytes(p, end, length)
+        ? -1 : 0;
+}
+
+/** Reads the header of the chunk at \a chunk, checking that all of the
+ * chunk, with a digest of \a digest_length bytes, ends by \a end.
+ * \returns The chunk's payload, whose length is written to \a *p_len, or
+ *   NULL (having reported it) if the chunk does not fit.
  */
-static void print_first_span(uint64_t total_epochs, const char *payload, int epo2)
+static const char *read_chunk_header(const char *data, const char *chunk,
+    const char *end, int digest_length, uint64_t *p_len)
+{
+    const char *rptr = chunk + 4;
+
+    if (next_uleb128(&rptr, end, p_len))
+    {
+        printf("  WARNING: chunk at offset %td (%.4s) has a bad length\n",
+            chunk - data, chunk);
+        return NULL;
+    }
+    if (end - rptr < digest_length
+        || *p_len > (uint64_t)(end - rptr - digest_length))
+    {
+        printf("  WARNING: chunk at offset %td (%.4s) would extend past"
+            " end of file\n", chunk - data, chunk);
+        return NULL;
+    }
+    return rptr;
+}
+
+/** Prints the epoch count and first span of the EPOC payload from
+ * \a payload to \a end, or of an EPO2 payload (with times in picoseconds
+ * rather than 1e-7 s) if \a epo2.
+ * \returns Zero, or -1 (having reported it) if the payload is too short.
+ */
+static int print_first_span(const char *payload, const char *end, int epo2,
+    uint64_t *p_total_epochs)
 {
     const char *rptr = payload;
     uint64_t ticks = epo2 ? 1000000000000ULL : 10000000ULL;
-    int64_t interval = read_sleb128(&rptr);
-    /* Negative interval = seconds; positive = already in ticks. */
-    if (interval < 0) interval = -interval * (int64_t)ticks;
+    uint64_t total_epochs, zigzag, count_minus_1, date, time_of_day;
+    double interval;
 
-    uint64_t count_minus_1 = read_uleb128(&rptr);
-    uint64_t date = read_uleb128(&rptr);
-    uint64_t time_of_day = read_uleb128(&rptr);
+    if (next_uleb128(&rptr, end, &total_epochs))
+        goto invalid;
+    *p_total_epochs = total_epochs;
+    if (!total_epochs)
+    {
+        printf("  Epochs: 0\n");
+        return 0;
+    }
+    if (next_uleb128(&rptr, end, &zigzag)
+        || next_uleb128(&rptr, end, &count_minus_1)
+        || next_uleb128(&rptr, end, &date)
+        || next_uleb128(&rptr, end, &time_of_day))
+        goto invalid;
+
+    /* Negative interval = seconds; positive = in ticks. */
+    interval = (zigzag & 1) ? (double)(zigzag >> 1) + 1
+        : (double)(zigzag >> 1) / (double)ticks;
 
     int yyyy;
     if (date < 1000000)
@@ -116,14 +158,51 @@ static void print_first_span(uint64_t total_epochs, const char *payload, int epo
         ", Span: interval=%.*f s, count=%" PRIu64
         ", %04d-%02d-%02d %02d:%02d:%02d.%0*" PRIu64 "\n",
         total_epochs, epo2 ? 12 : 7,
-        (double)interval / (double)ticks, count_minus_1 + 1,
+        interval, count_minus_1 + 1,
         yyyy, mm, dd, hh, mi, ss, epo2 ? 12 : 7, frac);
+    return 0;
+
+invalid:
+    printf("  Invalid epochs: truncated or overlong number\n");
+    return -1;
+}
+
+/** Prints how many epochs have flag 1 in the EPO2 payload from \a payload to
+ * \a end, using the library's decoder, which checks the whole payload. */
+static void print_restarts(const char *payload, const char *end)
+{
+    struct srnx_reader *srnx = NULL;
+    struct rinex_epoch *epochs = NULL;
+    size_t n_epochs = 0, ii, count = 0;
+
+    if (!srnx_reset(&srnx))
+        return;
+    if (srnx_decode_epochs(srnx, payload, end, 1, &epochs, &n_epochs))
+    {
+        printf("  Invalid epochs: %s\n", srnx_error(srnx));
+        n_epochs = 0;
+    }
+    for (ii = 0; ii < n_epochs; ++ii)
+        count += epochs[ii].flag == '1';
+    if (count)
+        printf("  Restarts (flag 1): %zu\n", count);
+    free(epochs);
+    srnx_close(srnx);
 }
 
 typedef struct {
     uint64_t scale_value;
     uint64_t count;
 } scale_entry;
+
+/* Counts for SOC2 chunks. */
+typedef struct {
+    uint64_t    count;
+    uint64_t    kind_count[3];      /* by predictor kind */
+    uint64_t    ssi_ref_count;
+    uint64_t    scale_count;        /* chunks with a scale */
+    uint64_t    order_count[3][8];  /* [predictor kind][delta order] */
+} soc_stats_t;
 
 typedef struct {
     int         epoc_count;
@@ -132,10 +211,7 @@ typedef struct {
     int         evtf_count;
     int         sate_count;
     uint64_t    socd_count;
-    uint64_t    soc2_count;
-    uint64_t    soc2_kind_count[4];  /* by predictor kind; [3] = extended */
-    uint64_t    soc2_ssi_ref_count;
-    uint64_t    soc2_order_count[3][8]; /* [predictor kind][delta order] */
+    soc_stats_t soc2;
     uint64_t    total_epochs;
     scale_entry scales[256];
     int         n_scales;
@@ -144,6 +220,138 @@ typedef struct {
     /* sleb_run_hist[n] = count of 0xFF blocks with run length n (1..128, >128). */
     uint64_t    sleb_run_hist[130]; /* index 0 unused; index 129 = ">128" */
 } file_stats_t;
+
+/** Counts the modes and schema of a SOC2 chunk with the payload \a rptr to
+ * \a end, but does not walk its blocks.
+ * \returns Zero, or -1 (having counted nothing) if the payload is invalid.
+ */
+static int scan_soc2(const char *rptr, const char *end, soc_stats_t *stats)
+{
+    uint64_t mode, kind, packed_len, schema;
+
+    if (skip_bytes(&rptr, end, 8)           /* observation name */
+        || skip_leb128(&rptr, end, 1)       /* count-minus-1 */
+        || skip_sized(&rptr, end)           /* LLIs */
+        || next_uleb128(&rptr, end, &mode))
+        return -1;
+    kind = mode & 3;
+    if (kind > SRNX_PRED_RATE)
+    {
+        printf("  WARNING: unknown predictor kind %" PRIu64 "\n", kind);
+        return -1;
+    }
+
+    /* Skip the SSIs and predictor fields to the delta order. */
+    if (skip_sized(&rptr, end))
+        return -1;
+    if (kind != SRNX_PRED_NONE)
+    {
+        /* Reference, num and den, and maybe stencil and max_span. */
+        if (skip_leb128(&rptr, end, kind != SRNX_PRED_VALUE ? 5 : 3))
+            return -1;
+    }
+    if (next_uleb128(&rptr, end, &packed_len)
+        || packed_len > (uint64_t)(end - rptr))
+        return -1;
+    end = rptr + packed_len;
+    if (next_uleb128(&rptr, end, &schema))
+        return -1;
+
+    if (mode >> 2)
+        stats->ssi_ref_count++;
+    stats->kind_count[kind]++;
+    stats->order_count[kind][schema & 7]++;
+    if (schema & 8)
+        stats->scale_count++;
+    return 0;
+}
+
+/** Counts the satellites in a SDIR chunk with the payload \a rptr to
+ * \a end into \a *n_sat.  Returns zero, or -1 if the payload is invalid. */
+static int scan_sdir(const char *rptr, const char *end, int *n_sat)
+{
+    *n_sat = 0;
+    if (skip_leb128(&rptr, end, 2))         /* EPOC and EVTF offsets */
+        return -1;
+    for (; rptr < end; ++*n_sat)
+    {
+        /* Each entry is a three-character name and a ULEB128 offset. */
+        if (skip_bytes(&rptr, end, 3) || skip_leb128(&rptr, end, 1))
+            return -1;
+    }
+    return 0;
+}
+
+/** Counts the schema, scale and blocks of a SOCD chunk with the payload
+ * \a rptr to \a end.  Returns zero, or -1 if the payload is invalid. */
+static int scan_socd(const char *rptr, const char *end, file_stats_t *stats)
+{
+    uint64_t packed_len, schema, scale_value = 1000, run_count;
+    int ii;
+
+    if (skip_bytes(&rptr, end, 8)           /* observation name */
+        || skip_leb128(&rptr, end, 1)       /* count-minus-1 */
+        || skip_sized(&rptr, end)           /* LLIs */
+        || skip_sized(&rptr, end)           /* SSIs */
+        || next_uleb128(&rptr, end, &packed_len)
+        || packed_len > (uint64_t)(end - rptr))
+        return -1;
+    end = rptr + packed_len;
+    if (next_uleb128(&rptr, end, &schema)
+        || ((schema & 8) && next_uleb128(&rptr, end, &scale_value))
+        || skip_leb128(&rptr, end, schema & 7)) /* initial state */
+        return -1;
+
+    stats->delta_order_count[schema & 7]++;
+    for (ii = 0; ii < stats->n_scales; ++ii)
+    {
+        if (stats->scales[ii].scale_value == scale_value)
+            break;
+    }
+    if (ii < stats->n_scales)
+        stats->scales[ii].count++;
+    else if (ii < 256)
+    {
+        stats->scales[ii].scale_value = scale_value;
+        stats->scales[ii].count = 1;
+        stats->n_scales++;
+    }
+
+    while (rptr < end)
+    {
+        uint8_t header = *(const uint8_t *)rptr++;
+        int res = 0;
+
+        stats->block_header_count[header]++;
+        if (header >> 5 < RNX_N_BLOCK_SIZES)
+        {
+            /* Bit matrix: (k+1) rows × (m/8) bytes each.
+             * bits per value = (header & 0x1F) + 1
+             * m ∈ rnx_block_sizes[] per high-3-bit index */
+            res = skip_bytes(&rptr, end, (uint64_t)((header & 0x1F) + 1)
+                * (uint64_t)(rnx_block_sizes[header >> 5] / 8));
+        }
+        else if (header == 0xFD || header == 0xFE)
+        {
+            /* Absent or zero run: ULEB128 count-minus-1. */
+            res = skip_leb128(&rptr, end, 1);
+        }
+        else if (header == 0xFF)
+        {
+            /* SLEB128 run: ULEB128 count-minus-1, then values, which take
+             * at least a byte each. */
+            if (next_uleb128(&rptr, end, &run_count)
+                || run_count >= (uint64_t)(end - rptr))
+                return -1;
+            stats->sleb_run_hist[run_count < 128 ? run_count + 1 : 129]++;
+            res = skip_leb128(&rptr, end, run_count + 1);
+        }
+        /* 0xE0–0xFC: reserved, no payload to skip. */
+        if (res)
+            return -1;
+    }
+    return 0;
+}
 
 static void scan_file(const char *filename, file_stats_t *stats)
 {
@@ -178,21 +386,33 @@ static void scan_file(const char *filename, file_stats_t *stats)
         munmap(addr, file_size);
         return;
     }
-    rptr = data + 4;
-    payload_len = read_uleb128(&rptr);
+    /* The digest's length is not known yet. */
+    const char *srnx_payload = read_chunk_header(data, data,
+        data + file_size, 0, &payload_len);
+    const char *srnx_end = srnx_payload ? srnx_payload + payload_len : NULL;
+    uint64_t major_ver, minor_ver, chunk_digest_id, file_digest_id;
+    uint64_t sdir_offset_uleb;
+    rptr = srnx_payload;
+    if (!srnx_payload
+        || next_uleb128(&rptr, srnx_end, &major_ver)
+        || next_uleb128(&rptr, srnx_end, &minor_ver)
+        || next_uleb128(&rptr, srnx_end, &chunk_digest_id)
+        || next_uleb128(&rptr, srnx_end, &file_digest_id)
+        || next_uleb128(&rptr, srnx_end, &sdir_offset_uleb))
+    {
+        fprintf(stderr, "Invalid SRNX header\n");
+        munmap(addr, file_size);
+        return;
+    }
 
-    const char *srnx_payload = rptr;
-    uint64_t major_ver = read_uleb128(&rptr);
-    uint64_t minor_ver = read_uleb128(&rptr);
-    int chunk_digest_id = (int)read_uleb128(&rptr);
-    int file_digest_id = (int)read_uleb128(&rptr);
-
-    int chunk_dig_raw = rnx_digest_length(chunk_digest_id);
-    int file_dig_raw = rnx_digest_length(file_digest_id);
+    int chunk_dig_raw = chunk_digest_id > INT_MAX ? -1
+        : rnx_digest_length((int)chunk_digest_id);
+    int file_dig_raw = file_digest_id > INT_MAX ? -1
+        : rnx_digest_length((int)file_digest_id);
     if (chunk_dig_raw < 0 || file_dig_raw < 0)
     {
         fprintf(stderr, "Unsupported digest id in SRNX header "
-            "(chunk=%d, file=%d)\n", chunk_digest_id, file_digest_id);
+            "(chunk=%" PRIu64 ", file=%" PRIu64 ")\n", chunk_digest_id, file_digest_id);
         munmap(addr, file_size);
         return;
     }
@@ -209,25 +429,31 @@ static void scan_file(const char *filename, file_stats_t *stats)
     }
     size_t walk_limit = file_size - (size_t)file_dig_raw;
 
-    uint64_t sdir_offset_uleb = read_uleb128(&rptr);
     int64_t sdir_offset = sdir_offset_uleb ? (int64_t)sdir_offset_uleb : -1;
 
     printf("SRNX: version %" PRIu64 ".%" PRIu64
-        ", chunk digest=%d, file digest=%d, SDIR offset=%" PRId64 "\n",
+        ", chunk digest=%" PRIu64 ", file digest=%" PRIu64 ", SDIR offset=%" PRId64 "\n",
         major_ver, minor_ver,
         chunk_digest_id, file_digest_id, sdir_offset);
 
     /* Advance past SRNX payload + digest to reach RHDR. */
-    const char *next_chunk_ptr = srnx_payload + payload_len + chunk_digest_length;
+    const char *walk_end = data + walk_limit;
+    const char *chunk = srnx_end + chunk_digest_length;
 
     /* --- Parse RHDR chunk --- */
-    if ((size_t)(next_chunk_ptr - data) + 4 < walk_limit
-        && memcmp(next_chunk_ptr, "RHDR", 4) == 0)
+    if (walk_end - chunk >= 4
+        && memcmp(chunk, "RHDR", 4) == 0)
     {
-        rptr = next_chunk_ptr + 4;
-        uint64_t rhdr_payload_len = read_uleb128(&rptr);
-        printf("RHDR: %" PRIu64 " bytes\n", rhdr_payload_len);
-        next_chunk_ptr = rptr + rhdr_payload_len + chunk_digest_length;
+        uint64_t rhdr_payload_len;
+        rptr = read_chunk_header(data, chunk, walk_end, chunk_digest_length,
+            &rhdr_payload_len);
+        if (rptr)
+        {
+            printf("RHDR: %" PRIu64 " bytes\n", rhdr_payload_len);
+            chunk = rptr + rhdr_payload_len + chunk_digest_length;
+        }
+        else
+            chunk = walk_end;
     }
     else
     {
@@ -236,21 +462,21 @@ static void scan_file(const char *filename, file_stats_t *stats)
 
     /* --- Iterate remaining chunks --- */
 
-    int64_t offset = next_chunk_ptr - data;
-    while (1)
+    const char *next_chunk;
+    for (; walk_end - chunk >= 4; chunk = next_chunk)
     {
-        const char *fourcc;
+        const char *fourcc = chunk;
+        int64_t offset = chunk - data;
+        const char *end;
         uint64_t plen;
+        int n_sat, res = 0;
 
-        offset = find_next_chunk(data, walk_limit, offset,
-            &fourcc, &plen, chunk_digest_length);
-        if (offset < 0) break;
-
-        rptr = data + offset + 4;
-        read_uleb128(&rptr); /* skip payload length field */
-
-        int64_t chunk_end = (int64_t)(rptr - data) + (int64_t)plen
-                          + chunk_digest_length;
+        rptr = read_chunk_header(data, chunk, walk_end, chunk_digest_length,
+            &plen);
+        if (!rptr)
+            break;
+        end = rptr + plen;
+        next_chunk = end + chunk_digest_length;
 
         /* What is the FOURCC? */
         if (memcmp(fourcc, "EPOC", 4) == 0 || memcmp(fourcc, "EPO2", 4) == 0)
@@ -260,31 +486,17 @@ static void scan_file(const char *filename, file_stats_t *stats)
                 stats->epo2_count++;
             else
                 stats->epoc_count++;
-            stats->total_epochs = read_uleb128(&rptr);
-            print_first_span(stats->total_epochs, rptr, epo2);
+            if (!print_first_span(rptr, end, epo2, &stats->total_epochs)
+                && epo2)
+                print_restarts(rptr, end);
         }
         else if (memcmp(fourcc, "SDIR", 4) == 0)
         {
             stats->sdir_count++;
-            const char *payload_start = rptr;
-            const char *payload_end = payload_start + plen;
-
-            /* Skip EPOC offset and EVTF offset. */
-            read_uleb128(&rptr);
-            read_uleb128(&rptr);
-
-            /* Count satellite entries: each is 3-char ID + ULEB128 offset. */
-            const char *sp = rptr;
-            int n_sat = 0;
-            while (sp + 3 <= payload_end)
-            {
-                sp += 3; /* 3-char satellite ID */
-                if (sp >= payload_end) break;
-                read_uleb128(&sp); /* file offset */
-                n_sat++;
-            }
-            printf("SDIR: %" PRId64 " offset, %d satellites\n",
-                offset, n_sat);
+            res = scan_sdir(rptr, end, &n_sat);
+            if (!res)
+                printf("SDIR: %" PRId64 " offset, %d satellites\n",
+                    offset, n_sat);
         }
         else if (memcmp(fourcc, "EVTF", 4) == 0)
             stats->evtf_count++;
@@ -293,135 +505,37 @@ static void scan_file(const char *filename, file_stats_t *stats)
         else if (memcmp(fourcc, "SOCD", 4) == 0)
         {
             stats->socd_count++;
-
-            /* Skip observation name (8 bytes). */
-            rptr += 8;
-            /* Skip observation count-minus-1. */
-            read_uleb128(&rptr);
-            /* Skip LLI data (ULEB128 length + RLE data). */
-            uint64_t lli_len = read_uleb128(&rptr);
-            rptr += lli_len;
-            /* Skip signal-strength data. */
-            uint64_t ssi_len = read_uleb128(&rptr);
-            rptr += ssi_len;
-
-            /* Packed observation data. */
-            uint64_t packed_len = read_uleb128(&rptr);
-            const char *packed_end = rptr + packed_len;
-
-            uint64_t schema = read_uleb128(&rptr);
-            int delta_order = (int)(schema & 7);
-            int has_scale = (int)(schema & 8);
-            uint64_t scale_value = has_scale ? read_uleb128(&rptr) : 1000;
-
-            stats->delta_order_count[delta_order]++;
-
-            /* Record scale factor. */
-            int found = 0;
-            for (int i = 0; i < stats->n_scales; i++)
-            {
-                if (stats->scales[i].scale_value == scale_value)
-                {
-                    stats->scales[i].count++;
-                    found = 1;
-                    break;
-                }
-            }
-            if (!found && stats->n_scales < 256)
-            {
-                stats->scales[stats->n_scales].scale_value = scale_value;
-                stats->scales[stats->n_scales].count = 1;
-                stats->n_scales++;
-            }
-
-            /* Skip initial SLEB128 state values (ZigZag, variable length). */
-            for (int i = 0; i < delta_order; i++)
-                read_sleb128(&rptr);
-
-            /* Walk blocks until packed_len consumed. */
-            while (rptr < packed_end)
-            {
-                uint8_t header = *(const uint8_t *)rptr++;
-                stats->block_header_count[header]++;
-
-                if (header >> 5 < RNX_N_BLOCK_SIZES)
-                {
-                    /* Bit matrix: (k+1) rows × (m/8) bytes each.
-                     * bits per value = (header & 0x1F) + 1
-                     * m ∈ rnx_block_sizes[] per high-3-bit index */
-                    rptr += ((header & 0x1F) + 1) * (rnx_block_sizes[header >> 5] / 8);
-                }
-                else if (header == 0xFD)
-                {
-                    /* Absent run: ULEB128 count-minus-1. */
-                    read_uleb128(&rptr);
-                }
-                else if (header == 0xFE)
-                {
-                    /* Zero run: ULEB128 count-minus-1. */
-                    read_uleb128(&rptr);
-                }
-                else if (header == 0xFF)
-                {
-                    /* SLEB128 run: ULEB128 count-minus-1, then values. */
-                    uint64_t run_count = read_uleb128(&rptr);
-                    int hist_idx = (int)(run_count + 1);
-                    if (hist_idx > 128) hist_idx = 129;
-                    stats->sleb_run_hist[hist_idx]++;
-                    for (uint64_t j = 0; j <= run_count; j++)
-                        read_sleb128(&rptr);
-                }
-                /* 0xE0–0xFC: reserved, no payload to skip. */
-            }
-
-            if (rptr != packed_end)
-            {
-                printf("  WARNING: SOCD block walk overshot by %td bytes\n",
-                    rptr - packed_end);
-            }
+            res = scan_socd(rptr, end, stats);
         }
         else if (memcmp(fourcc, "SOC2", 4) == 0)
         {
-            /* Summarize the mode value; split-Rice blocks are not walked. */
-            stats->soc2_count++;
-            rptr += 8;               /* observation name */
-            read_uleb128(&rptr);     /* count-minus-1 */
-            uint64_t lli_len = read_uleb128(&rptr);
-            rptr += lli_len;
-            uint64_t mode = read_uleb128(&rptr);
-            stats->soc2_kind_count[mode & 3]++;
-            if (mode >> 2)
-                stats->soc2_ssi_ref_count++;
-            if ((mode & 3) < 3)
-            {
-                /* Skip the SSIs and predictor fields to the delta order. */
-                uint64_t ssi_len = read_uleb128(&rptr);
-                rptr += ssi_len;
-                if ((mode & 3) != 0)
-                {
-                    read_uleb128(&rptr);  /* reference */
-                    read_sleb128(&rptr);  /* num */
-                    read_uleb128(&rptr);  /* den */
-                    if ((mode & 3) == 2)
-                    {
-                        read_uleb128(&rptr);  /* stencil */
-                        read_uleb128(&rptr);  /* max_span */
-                    }
-                }
-                read_uleb128(&rptr);      /* packed length */
-                stats->soc2_order_count[mode & 3][read_uleb128(&rptr) & 7]++;
-            }
+            stats->soc2.count++;
+            res = scan_soc2(rptr, end, &stats->soc2);
         }
         else
         {
             printf("  WARNING: unrecognized chunk %.4s at offset %" PRId64
                 " (%" PRIu64 " bytes)\n", fourcc, offset, plen);
         }
-
-        offset = chunk_end;
+        if (res)
+            printf("  WARNING: %.4s chunk at offset %" PRId64
+                " has an invalid payload\n", fourcc, offset);
     }
 
     munmap(addr, file_size);
+}
+
+static void soc_merge(soc_stats_t *agg, const soc_stats_t *stats)
+{
+    agg->count         += stats->count;
+    agg->ssi_ref_count += stats->ssi_ref_count;
+    agg->scale_count   += stats->scale_count;
+    for (int k = 0; k < 3; k++)
+    {
+        agg->kind_count[k] += stats->kind_count[k];
+        for (int i = 0; i < 8; i++)
+            agg->order_count[k][i] += stats->order_count[k][i];
+    }
 }
 
 static void agg_merge(file_stats_t *agg, const file_stats_t *stats)
@@ -432,13 +546,7 @@ static void agg_merge(file_stats_t *agg, const file_stats_t *stats)
     agg->evtf_count   += stats->evtf_count;
     agg->sate_count   += stats->sate_count;
     agg->socd_count   += stats->socd_count;
-    agg->soc2_count   += stats->soc2_count;
-    for (int i = 0; i < 4; i++)
-        agg->soc2_kind_count[i] += stats->soc2_kind_count[i];
-    agg->soc2_ssi_ref_count += stats->soc2_ssi_ref_count;
-    for (int k = 0; k < 3; k++)
-        for (int i = 0; i < 8; i++)
-            agg->soc2_order_count[k][i] += stats->soc2_order_count[k][i];
+    soc_merge(&agg->soc2, &stats->soc2);
     agg->total_epochs += stats->total_epochs;
 
     for (int i = 0; i < stats->n_scales; i++)
@@ -490,6 +598,28 @@ static void print_block_header(int i, uint64_t count)
         printf("  0x%02X (reserved): %" PRIu64 "\n", i, count);
 }
 
+/** Prints the counts of SOC2 chunks. */
+static void print_soc2(const soc_stats_t *soc)
+{
+    static const char *const kinds[3] = { "none", "value", "rate" };
+
+    printf("  SOC2: %" PRIu64 "\n", soc->count);
+    if (soc->count == 0)
+        return;
+    printf("    predictor kinds:");
+    for (int k = 0; k < 3; k++)
+        printf("%s %s %" PRIu64, k ? "," : "", kinds[k], soc->kind_count[k]);
+    printf("\n    SSI references: %" PRIu64 "\n", soc->ssi_ref_count);
+    printf("    scales: %" PRIu64 "\n", soc->scale_count);
+    for (int k = 0; k < 3; k++)
+    {
+        printf("    delta orders (predictor kind %d):", k);
+        for (int i = 0; i < 8; i++)
+            printf(" %" PRIu64, soc->order_count[k][i]);
+        printf("\n");
+    }
+}
+
 static void print_summary(const file_stats_t *agg)
 {
     printf("Chunk totals:\n");
@@ -500,22 +630,7 @@ static void print_summary(const file_stats_t *agg)
     printf("  EVTF: %d\n", agg->evtf_count);
     printf("  SATE: %d\n", agg->sate_count);
     printf("  SOCD: %" PRIu64 "\n", agg->socd_count);
-    printf("  SOC2: %" PRIu64 "\n", agg->soc2_count);
-    if (agg->soc2_count > 0)
-    {
-        printf("    predictor kinds: none %" PRIu64 ", value %" PRIu64
-            ", rate %" PRIu64 ", extended %" PRIu64 "\n",
-            agg->soc2_kind_count[0], agg->soc2_kind_count[1],
-            agg->soc2_kind_count[2], agg->soc2_kind_count[3]);
-        printf("    SSI references: %" PRIu64 "\n", agg->soc2_ssi_ref_count);
-        for (int k = 0; k < 3; k++)
-        {
-            printf("    delta orders (predictor kind %d):", k);
-            for (int i = 0; i < 8; i++)
-                printf(" %" PRIu64, agg->soc2_order_count[k][i]);
-            printf("\n");
-        }
-    }
+    print_soc2(&agg->soc2);
 
     printf("\nTotal epochs: %" PRIu64 "\n", agg->total_epochs);
 

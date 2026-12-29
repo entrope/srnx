@@ -1156,17 +1156,8 @@ static int srnx_find_epochs(
     return res;
 }
 
-/** Decodes the payload of an EPOC or EPO2 chunk.
- *
- * \param[in,out] srnx SRNX file, which receives any error message.
- * \param[in] epoc Start of the payload.
- * \param[in] end End of the payload.
- * \param[in] epo2 Nonzero for EPO2, zero for EPOC.
- * \param[in,out] p_epoch As for srnx_get_epochs().
- * \param[out] p_epochs_len As for srnx_get_epochs().
- * \returns Zero on success, else a positive errno or negative srnx_errno.
- */
-static int srnx_decode_epochs(
+/* Doc comment in rnx_priv.h. */
+int srnx_decode_epochs(
     struct srnx_reader *srnx,
     const char *epoc,
     const char *end,

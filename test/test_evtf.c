@@ -303,6 +303,8 @@ static void roundtrip(const char *input, int expected_epochs, int expected_event
         snprintf(cmd, sizeof cmd, "\"%s\" %s - %s <%s", RNX2SRNX_PATH,
             g_convert_args, srnx, input);
         ok(system(cmd) == 0, "event-only input also converts through stdin");
+        snprintf(cmd, sizeof cmd, "\"%s\" %s", SRNX_SCAN_PATH, srnx);
+        ok(output_has(cmd, "Epochs: 0\n"), "srnx_scan reports no epochs");
     }
     remove(srnx); remove(rnx); remove("evtf_search.out");
 }
@@ -671,6 +673,20 @@ static void test_old_restart(int version)
     snprintf(cmd, sizeof cmd, "\"%s\" evtf_old.srnx evtf_new.srnx", RNXCMP_PATH);
     ok(system(cmd) == 0, "v%d: rnxcmp finds no difference from the old file", version);
 
+    snprintf(cmd, sizeof cmd, "\"%s\" evtf_new.srnx", SRNX_SCAN_PATH);
+    ok(output_has(cmd, "Restarts (flag 1): 1\n"), "v%d: srnx_scan counts restarts", version);
+    for (pos = bytes; memcmp(pos, "EPO2", 4); )
+        pos = next_chunk(pos);
+    bytes[next_chunk(pos) - bytes - 1] = 5;
+    {
+        FILE *file = fopen("evtf_new2.srnx", "wb");
+        if (!file || fwrite(bytes, 1, len, file) != len || fclose(file))
+            BAIL_OUT("cannot write bad file");
+    }
+    snprintf(cmd, sizeof cmd, "\"%s\" evtf_new2.srnx", SRNX_SCAN_PATH);
+    ok(output_has(cmd, "Invalid epochs: "), "v%d: srnx_scan reports a bad list", version);
+    remove("evtf_new2.srnx");
+
     /* The flag itself matters. */
     pos = (const unsigned char *)strstr(text, rec[1]);
     text[(const char *)pos - text + (version == 2 ? 28 : 31)] = '0';
@@ -876,6 +892,179 @@ static void test_future_version(void)
         "SRNX 3.0 is recognized before the end of stdin");
 }
 
+/** srnx_scan does not read past the end of an epoch chunk's payload. */
+static void test_scan_bounds(void)
+{
+    /* Each is the start of a payload, cut short or wrong, unless \a want has a
+     * number of epochs. */
+    static const struct
+    {
+        const char *what;
+        unsigned char size, bytes[16];
+        const char *want;
+    } cases[] = {
+        { "empty payload", 0, {0}, "Invalid epochs: " },
+        { "count only", 1, {3}, "Invalid epochs: " },
+        { "unterminated time", 7, {1, 0, 0, 0xe9, 0xad, 0xd3, 0x09}, "Invalid epochs: " },
+        { "overlong count", 14, {0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+            0x80, 0x80, 2, 0, 0, 1, 0}, "Invalid epochs: " },
+        { "padded count", 14, {0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+            0x80, 0x80, 0, 0, 0, 1, 0}, "Epochs: 0\n" },
+        { "one epoch", 8, {1, 0, 0, 0xe9, 0xad, 0xd3, 0x09, 0}, "Epochs: 1, Span: " },
+    };
+    char cmd[2048];
+    size_t ii;
+    int epo2;
+
+    for (epo2 = 0; epo2 < 2; ++epo2)
+        for (ii = 0; ii < sizeof cases / sizeof cases[0]; ++ii)
+        {
+            /* What follows the chunk would complete the span. */
+            FILE *file = fopen("evtf_scan.srnx", "wb");
+            if (!file)
+                BAIL_OUT("cannot write scan fixture");
+            fwrite("SRNX\5", 1, 5, file);
+            fprintf(file, "%c%c%c%c%c", 1 + epo2, 0, 0, 0, 0);
+            fwrite("RHDR\0", 1, 5, file);
+            fprintf(file, "%s%c", epo2 ? "EPO2" : "EPOC", cases[ii].size);
+            fwrite(cases[ii].bytes, 1, cases[ii].size, file);
+            fwrite("XXXX\0XXXX\0", 1, 10, file);
+            fclose(file);
+            snprintf(cmd, sizeof cmd, "\"%s\" evtf_scan.srnx", SRNX_SCAN_PATH);
+            ok(output_has(cmd, cases[ii].want), "srnx_scan, %s with %s",
+                epo2 ? "EPO2" : "EPOC", cases[ii].what);
+            ok(cases[ii].want[0] == 'E' || !output_has(cmd, "Span: "),
+                "no span from outside the payload");
+        }
+    remove("evtf_scan.srnx");
+}
+
+/** srnx_scan does not read past the end of a file to get the length or the
+ * contents of its last chunk.  Each file fills whole pages, so reading further would fail. */
+static void test_scan_file_end(void)
+{
+    static const struct
+    {
+        const char *what;
+        unsigned char size, bytes[40];
+        const char *want;
+    } cases[] = {
+        { "no length", 4, "SOC2", "(SOC2) has a bad length" },
+        { "unterminated length", 6, "SOC2\x80\x80", "(SOC2) has a bad length" },
+        { "overlong length", 14, "SOC2\x80\x80\x80\x80\x80\x80\x80\x80\x80\2",
+            "(SOC2) has a bad length" },
+        { "huge length", 14, "SOC2\xff\xff\xff\xff\xff\xff\xff\xff\xff\1",
+            "(SOC2) would extend past" },
+        { "length past the end", 6, "SOC2\2x", "(SOC2) would extend past" },
+        { "unterminated RHDR length", 6, "RHDR\x80\x80", "(RHDR) has a bad length" },
+        { "SDIR, unterminated offset", 7, "SDIR\2\0\x80",
+            "SDIR chunk at offset " },
+        { "SDIR, name without offset", 10, "SDIR\5\0\0G01",
+            "SDIR chunk at offset " },
+        { "SOC2, short name", 7, "SOC2\2G0", "SOC2 chunk at offset " },
+        { "SOC2, LLIs past the end", 15, "SOC2\xaG01\0C1C\0\0\x7f",
+            "SOC2 chunk at offset " },
+        { "SOC2, unterminated schema", 19,
+            "SOC2\xeG01\0C1C\0\0\0\0\0\1\x80", "SOC2 chunk at offset " },
+        { "SOC2, unknown predictor kind", 19,
+            "SOC2\xeG01\0C1C\0\0\0\3\0\1\0", "SOC2 chunk at offset " },
+        { "SOCD, SSIs past the end", 16, "SOCD\xbG01\0C1C\0\0\0\x7f",
+            "SOCD chunk at offset " },
+        { "SOCD, matrix past the end", 19, "SOCD\xeG01\0C1C\0\0\0\0\2\0\0",
+            "SOCD chunk at offset " },
+        { "SOCD, huge run", 29, "SOCD\x18G01\0C1C\0\0\0\0\xc\0\xff"
+            "\xff\xff\xff\xff\xff\xff\xff\xff\xff\1", "SOCD chunk at offset " },
+        { "restarts before a bad chunk", 21,
+            "EPO2\xb\1\0\0\xe9\xad\xd3\x9\0\0\0\0SOC2\x80",
+            "Restarts (flag 1): 1\n" },
+    };
+    size_t page = (size_t)sysconf(_SC_PAGESIZE), used, pad, ii;
+    char *bytes = malloc(page), cmd[2048];
+    FILE *file;
+    int is_rhdr;
+
+    if (!bytes)
+        BAIL_OUT("out of memory");
+    snprintf(cmd, sizeof cmd, "\"%s\" evtf_scan.srnx", SRNX_SCAN_PATH);
+    for (ii = 0; ii <= sizeof cases / sizeof cases[0]; ++ii)
+    {
+        /* The last file is an SRNX chunk without a complete length. */
+        file = fopen("evtf_scan.srnx", "wb");
+        if (!file)
+            BAIL_OUT("cannot write scan fixture");
+        if (ii == sizeof cases / sizeof cases[0])
+        {
+            memset(bytes, 0x80, page);
+            memcpy(bytes, "SRNX", 4);
+            fwrite(bytes, 1, page, file);
+            fclose(file);
+            ok(output_has(cmd, "(SRNX) has a bad length"),
+                "srnx_scan, unterminated SRNX length");
+            break;
+        }
+
+        /* Pad the SRNX or RHDR payload, whose lengths take three bytes. */
+        is_rhdr = !memcmp(cases[ii].bytes, "RHDR", 4);
+        used = 7 + (is_rhdr ? 0 : 7);
+        pad = page - used - cases[ii].size;
+        memset(bytes, 0, page);
+        memcpy(bytes, "SRNX", 4);
+        if (is_rhdr)
+        {
+            bytes[4] = (char)(pad | 128);
+            bytes[5] = (char)(pad >> 7 | 128);
+            bytes[6] = (char)(pad >> 14);
+            bytes[7] = 1;
+        }
+        else
+        {
+            /* A five-byte SRNX payload with a padded length. */
+            pad -= 5;
+            memcpy(bytes + 4, "\x85\x80\0\1", 4);
+            memcpy(bytes + 12, "RHDR", 4);
+            bytes[16] = (char)(pad | 128);
+            bytes[17] = (char)(pad >> 7 | 128);
+            bytes[18] = (char)(pad >> 14);
+        }
+        memcpy(bytes + page - cases[ii].size, cases[ii].bytes, cases[ii].size);
+        fwrite(bytes, 1, page, file);
+        fclose(file);
+        ok(output_has(cmd, cases[ii].want), "srnx_scan, %s", cases[ii].what);
+    }
+    free(bytes);
+    remove("evtf_scan.srnx");
+}
+
+/** srnx_scan accepts every kind of chunk that rnx2srnx writes. */
+static void test_scan_valid(void)
+{
+    static const char *const args[] = { "", "--soc2", "--socd" };
+    static const char blank[] =
+        "     3.04           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n"
+        "G    2 C1C L1C                                              SYS / # / OBS TYPES\n"
+        "                                                            END OF HEADER\n"
+        "> 2024 10 01 00 00  0.0000000  0  2\nG01  20001000.000 6 100005000.000 6\nG02\n";
+    size_t n_args = sizeof args / sizeof args[0], ii;
+    char cmd[2048];
+
+    for (ii = 0; ii < 2 * n_args; ++ii)
+    {
+        /* The second file has a satellite without any signals. */
+        const char *arg = args[ii % n_args];
+        write_file("evtf_test.rnx", ii < n_args ? tc_v3_rnx : blank);
+        remove("evtf_scan.srnx");
+        snprintf(cmd, sizeof cmd, "\"%s\" %s evtf_test.rnx evtf_scan.srnx",
+            RNX2SRNX_PATH, arg);
+        if (run_status(cmd))
+            BAIL_OUT("cannot convert scan fixture");
+        snprintf(cmd, sizeof cmd, "\"%s\" evtf_scan.srnx", SRNX_SCAN_PATH);
+        ok(run_status(cmd) == 0 && !output_has(cmd, "WARNING"),
+            "srnx_scan accepts rnx2srnx %s%s", arg,
+            ii < n_args ? "" : ", satellite without signals");
+    }
+    remove("evtf_test.rnx"); remove("evtf_scan.srnx");
+}
+
 int main(int argc, char *argv[])
 {
     char *escaped;
@@ -906,6 +1095,9 @@ int main(int argc, char *argv[])
     if (!g_convert_args[0])
         test_default_version();
     test_future_version();
+    test_scan_bounds();
+    test_scan_file_end();
+    test_scan_valid();
     done_testing();
     return exit_status();
 }
