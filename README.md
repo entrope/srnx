@@ -201,15 +201,17 @@ that the column-by-column `srnx.h` functions leave them in EVTF.  When
 By default, the output is SRNX 2.0, with observation columns in `SOC3`
 chunks.  Each signal is predicted from another signal of the same satellite
 (a carrier phase, or for pseudoranges and Doppler perhaps an earlier one of
-the same type), when that is smaller.  Signal-strength indicators may be
+the same type), from an estimate of the receiver clock in an `RCLK` chunk,
+or from both, when that is smaller.  Signal-strength indicators may be
 predicted from a signal-strength observation.  The remaining values are
 delta-coded, perhaps filtered, and then table-coded.  Referenced chunks are
 written before the chunks that use them.
 
 For readers that do not support version 2.0, `--soc2` writes the `SOC2`
 chunks of revision 1.1, which use split Golomb-Rice blocks instead of tables
-and have no filters or fractional scales.  `--socd` writes the
-`SOCD` chunks of revision 1.0.
+and have no clock, filters or fractional scales.  `--socd` writes the
+`SOCD` chunks of revision 1.0.  Whole days of files from the CORS network
+are about 10% smaller with `SOC3` than with `SOC2`.
 
 Version 2.0 stores epochs in an `EPO2` chunk, and 1.x stores them in `EPOC`.
 Files with picoseconds (from RINEX 4.02) or flag-1 epochs need `EPO2`, so

@@ -8,7 +8,8 @@
  * then checks that SOC2 and SOCD conversions load back exactly, that the
  * expected SOC2 features were used, that newer minor versions are
  * accepted but newer major versions are not, and that corrupted SOC2
- * payloads fail cleanly.  Then does the same for the SOC3 chunks of SRNX 2.0.
+ * payloads fail cleanly.  Then does the same for the SOC3 and RCLK chunks
+ * of SRNX 2.0.
  */
 
 #include "rinex/rinex.h"
@@ -42,6 +43,9 @@ static const char *bad_path = "test_soc2_bad.srnx";
  * satellite 3's L2W, D2W and S2W, each followed by an LLI for L2W. */
 static int fine_strengths;
 
+/* Nonzero to write phases and Doppler with noise from the receiver clock. */
+static int noisy_clock;
+
 /* Deterministic noise in [-1, 1). */
 static double noise(unsigned *state)
 {
@@ -74,7 +78,8 @@ static void write_rinex(void)
 {
     const double c = 299792458.0, f1 = 1575420000.0, f2 = 1227600000.0;
     FILE *out = fopen(rnx_path, "w");
-    unsigned rng = 1, s_rng = 2;
+    unsigned rng = 1, s_rng = 2, clock_rng = 3;
+    double clock = 0, clock_rate = 0;
     int ee, ss;
 
     if (!out)
@@ -89,6 +94,15 @@ static void write_rinex(void)
     {
         /* Satellite 2 is absent for epochs 40..44. */
         int n_sats = (ee >= 40 && ee < 45) ? N_SATS - 1 : N_SATS;
+        /* A special event, to test the order of chunks. */
+        if (noisy_clock && ee == 0)
+            fprintf(out, "> 2020 07 07 00 00  0.0000000  4  1\n%-60s%s\n",
+                "test event", "COMMENT");
+        if (noisy_clock)
+        {
+            clock += 30.0 * noise(&clock_rng);
+            clock_rate = 30.0 * noise(&clock_rng);
+        }
         fprintf(out, "> 2020 07 07 00 %02d %10.7f  0 %2d\n",
             ee / 60, (double)(ee % 60), n_sats);
         for (ss = 0; ss < N_SATS; ++ss)
@@ -99,7 +113,8 @@ static void write_rinex(void)
             if (ss == 1 && ee >= 40 && ee < 45)
                 continue;
             range = 2.1e7 + 1e6 * ss + (650.0 - 300.0 * ss) * tt + 0.04 * tt * tt;
-            rate = (650.0 - 300.0 * ss) + 0.08 * tt;
+            rate = (650.0 - 300.0 * ss) + 0.08 * tt + clock_rate;
+            range += clock;
             s1 = 44.0 + 6.0 * sin(tt / 15.0 + ss);
             /* S1W and S2W are equal, but too noisy to predict otherwise. */
             s2 = s1 - 4.0 + noise(&s_rng);
@@ -768,6 +783,96 @@ static void check_tables(void)
     ok(bad_states == 0, "token tables reach every state from every token");
 }
 
+/* Checks that srnx_scan finds the same predictor kinds in \a raw_path as
+ * \a counts, and nothing wrong. */
+static void check_scan(const struct soc3_counts *counts)
+{
+    FILE *out = popen(SRNX_SCAN_PATH " test_soc2_raw.srnx", "r");
+    char line[512], want[2][64];
+    int found = 0, warnings = 0;
+
+    snprintf(want[0], sizeof want[0], ", clock %d,", counts->kinds[3]);
+    snprintf(want[1], sizeof want[1], ", rate and clock %d\n", counts->kinds[4]);
+    while (out && fgets(line, sizeof line, out))
+    {
+        warnings += strstr(line, "WARNING") != NULL;
+        found += strstr(line, "predictor kinds:") && strstr(line, want[0])
+            && strstr(line, want[1]);
+    }
+    ok(out && pclose(out) == 0 && !warnings, "srnx_scan reads a file with RCLK");
+    ok(found == 1, "srnx_scan counts predictors that use the clock");
+}
+
+/* Checks that files whose phases and Doppler share the receiver clock's
+ * noise use, and load correctly with, both columns of an RCLK chunk. */
+static void check_clock(void)
+{
+    static const char *const args = "--chunk-digest=0 --file-digest=0";
+    struct rinex_data text, data;
+    struct chunk_info chunks[64], epo2, evtf;
+    struct soc3_counts counts;
+    unsigned char *buf;
+    const char *err;
+    size_t len, plain_len;
+    int n, res;
+
+    noisy_clock = 1;
+    write_rinex();
+    noisy_clock = 0;
+    err = rinex_load_file(rnx_path, &text);
+    if (err)
+        BAIL_OUT("synthetic RINEX did not load: %s", err);
+    convert("--soc2 --chunk-digest=0 --file-digest=0", raw_path);
+    free(read_file(raw_path, &plain_len));
+    ok(convert(args, raw_path) == 0, "convert a noisy clock to SOC3");
+    check_loads(&text, "RCLK");
+
+    buf = read_file(raw_path, &len);
+    if (!buf)
+        BAIL_OUT("cannot read %s", raw_path);
+    ok(len < plain_len, "a noisy clock is smaller when shared (%zu < %zu)",
+        len, plain_len);
+    ok(buf[5] == 2 && buf[6] == 0, "file with RCLK has version 2.0");
+    ok(list_chunks(buf, len, "EPO2", chunks, 64) == 1
+        && list_chunks(buf, len, "EPOC", chunks, 64) == 0,
+        "file with RCLK has EPO2, not EPOC");
+    n = list_chunks(buf, len, "RCLK", chunks, 64);
+    ok(n == 1 && buf[chunks[0].payload] == 1, "one RCLK chunk with two columns");
+    ok(list_chunks(buf, len, "EPO2", &epo2, 1) == 1
+        && list_chunks(buf, len, "EVTF", &evtf, 1) == 1
+        && chunks[0].start == epo2.payload + epo2.length
+        && evtf.start == chunks[0].payload + chunks[0].length,
+        "RCLK comes just after EPO2, and EVTF after that");
+    counts = count_soc3();
+    ok(counts.kinds[3] == N_SATS, "reference phases use the clock (%d chunks)",
+        counts.kinds[3]);
+    ok(counts.kinds[4] >= N_SATS, "Doppler uses the clock (%d chunks)",
+        counts.kinds[4]);
+    check_scan(&counts);
+
+    fuzz_chunks("RCLK", 0, 3000);
+    fuzz_chunks("SOC3", 8, 3000);
+
+    /* Without the RCLK chunk, the file must be rejected. */
+    n = list_chunks(buf, len, "RCLK", chunks, 64);
+    memcpy(buf + chunks[0].start, "XCLK", 4);
+    write_file(bad_path, buf, len);
+    res = srnx_load(bad_path, &data);
+    ok(res != 0 && strstr(data.error, "RCLK"), "missing RCLK is an error (%s)",
+        res ? data.error : "loaded");
+    free_rinex_data(&data);
+    free(buf);
+
+    /* Without noise there is nothing to gain, so there is no RCLK chunk. */
+    write_rinex();
+    convert(args, raw_path);
+    buf = read_file(raw_path, &len);
+    n = buf ? list_chunks(buf, len, "RCLK", chunks, 64) : -1;
+    ok(n == 0, "no RCLK chunk for a perfect clock");
+    free(buf);
+    free_rinex_data(&text);
+}
+
 /* Checks that \a raw_path loads like \a text after its SDIR offset is
  * removed, so that the reader has to search for each satellite. */
 static void check_without_sdir(const struct rinex_data *text, const char *what)
@@ -885,6 +990,7 @@ int main(void)
     check_tables();
     check_soc3();
     check_long();
+    check_clock();
 
     free_rinex_data(&text);
     remove(rnx_path);

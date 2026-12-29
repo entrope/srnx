@@ -297,8 +297,9 @@ set_property(TEST evtf_socd PROPERTY LABELS function)
 add_executable(test_soc2 test/test_soc2.c)
 target_link_libraries(test_soc2 rinex tap m)
 target_compile_definitions(test_soc2 PRIVATE
-    RNX2SRNX_PATH="$<TARGET_FILE:rnx2srnx>")
-add_dependencies(test_soc2 rnx2srnx)
+    RNX2SRNX_PATH="$<TARGET_FILE:rnx2srnx>"
+    SRNX_SCAN_PATH="$<TARGET_FILE:srnx_scan>")
+add_dependencies(test_soc2 rnx2srnx srnx_scan)
 add_test(NAME soc2 COMMAND test_soc2)
 set_property(TEST soc2 PROPERTY LABELS function)
 
