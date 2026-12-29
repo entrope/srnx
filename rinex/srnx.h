@@ -7,6 +7,7 @@
 #define SRNX_H_a2b6e4a7_3fda_4ba2_8ed1_67b906d55b2c
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "rinex_epoch.h"
 
@@ -53,6 +54,9 @@ struct srnx_load_slot
 };
 
 #define SRNX_OPEN_UNCHECKED 1
+
+/** Newest SRNX major version that this library can read. */
+#define SRNX_MAX_MAJOR 2
 
 /** Contains a RINEX satellite name. */
 struct srnx_satellite_name
@@ -128,7 +132,11 @@ int srnx_get_header(
 );
 
 /** Loads the RINEX epoch values from a SRNX file's EPOC or EPO2 chunk.
- * With EPO2, every epoch has picoseconds (rinex_epoch.has_ps).
+ * If any epoch in EPO2 is not a multiple of 1e-7 s, every epoch has
+ * picoseconds (rinex_epoch.has_ps); else none does.  The flag of each
+ * epoch is '1' if EPO2 lists it as the first after a restart, else '0'.
+ * A file with neither chunk has no epochs, but it is an error if it has any
+ * other chunk that depends on them.
  *
  * \param[in] srnx SRNX reader object.
  * \param[in,out] p_epoch Receives pointer to epoch structures.
@@ -141,9 +149,11 @@ int srnx_get_epochs(
     size_t *p_epochs_len
 );
 
-/* Loads the next EVTF record from a SRNX file. Flags 1 and 6 include
- * the complete satellite/value records in RINEX text; they are not part
- * of the EPOC/EPO2 array or the SOCD values returned by the column APIs.
+/* Loads the next EVTF record from a SRNX file. Flag 6 (and flag 1, in
+ * files older than SRNX 2.0) includes the complete satellite/value
+ * records in RINEX text; they are not part of the EPOC/EPO2 array or the
+ * values returned by the column APIs.  (srnx_load() and rinex_open() do
+ * return such flag-1 records as ordinary epochs.)
  *
  * \param[in] srnx SRNX reader object.
  * \param[in,out] p_event Receives pointer to special event text.
@@ -303,5 +313,10 @@ int srnx_verify_file_digest(struct srnx_reader *srnx);
  *   \a out->error).
  */
 int srnx_load(const char *filename, struct rinex_data *out);
+
+/** Like srnx_load(), but any flag-1 records in EVTF (from before SRNX 2.0)
+ * stay in rinex_data.event[], with their exact text, instead of becoming
+ * ordinary epochs. */
+int srnx_load_as_stored(const char *filename, struct rinex_data *out);
 
 #endif /* !defined(SRNX_H_a2b6e4a7_3fda_4ba2_8ed1_67b906d55b2c) */

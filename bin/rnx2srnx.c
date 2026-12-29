@@ -186,16 +186,17 @@ static int indicator_idx(unsigned char ch)
 
 /* ---- Epoch span helper (shared) ---- */
 
-/** Returns nonzero if any epoch in \a data has picosecond digits, so
- * the output needs an EPO2 chunk rather than EPOC.
+/** Returns nonzero if any epoch in \a data has picosecond digits, or is
+ * the first after a restart (flag 1), so the output needs an EPO2 chunk
+ * (and SRNX 2.0) rather than EPOC.
  */
-static int epochs_have_ps(const struct rinex_data *data)
+static int epochs_need_epo2(const struct rinex_data *data)
 {
     int ii;
 
     for (ii = 0; ii < data->epoch_used; ++ii)
     {
-        if (data->epoch[ii].has_ps)
+        if (data->epoch[ii].has_ps || data->epoch[ii].flag == '1')
             return 1;
     }
     return 0;
@@ -291,6 +292,45 @@ static void next_epoch_span(const struct rinex_data *data, int start,
     span->date = e0->yyyy_mm_dd;
     span->time = (uint64_t)((e0->hh_mm / 100) * 100 + e0->hh_mm % 100)
         * (uint64_t)(100 * ticks) + (uint64_t)epoch_sec_ticks(e0, epo2);
+}
+
+/** Checks whether \a data has flag-1 epochs but spans too long for EPO2.
+ * Unless something else needs EPO2, the file can still be written as SRNX
+ * 1.x, with those epochs in EVTF (see rinex_settle_restarts()).
+ */
+static int restarts_need_evtf(const struct rinex_data *data)
+{
+    int ii;
+
+    for (ii = 0; ii < data->epoch_used; ++ii)
+    {
+        if (data->epoch[ii].flag == '1')
+            return !rnx_epoch_ps_span_ok(data->epoch, (size_t)data->epoch_used);
+    }
+    return 0;
+}
+
+/** Returns nonzero if any epoch in \a data has picosecond digits. */
+static int epochs_have_ps(const struct rinex_data *data)
+{
+    int ii;
+
+    for (ii = 0; ii < data->epoch_used; ++ii)
+    {
+        if (data->epoch[ii].has_ps)
+            return 1;
+    }
+    return 0;
+}
+
+/** Finds the first flag-1 epoch of \a data from index \a start on.
+ * \returns Its index, or data->epoch_used if there are no more.
+ */
+static int next_restart(const struct rinex_data *data, int start)
+{
+    while (start < data->epoch_used && data->epoch[start].flag != '1')
+        ++start;
+    return start;
 }
 
 /* ---- SDIR entry (shared) ---- */
@@ -800,7 +840,7 @@ static int rice_select_order(const int64_t *delta_matrix, int count,
 
 struct soc2_pred
 {
-    int      kind;     /* SRNX_PRED_NONE, SRNX_PRED_VALUE or SRNX_PRED_RATE */
+    int      kind;     /* SRNX_PRED_* */
     int      ref;      /* reference observation index */
     int64_t  num;
     uint64_t den;
@@ -1078,10 +1118,8 @@ static int soc2_build_seq(int64_t *seq, const int64_t *obs, int count,
             {
                 int64_t dt = t7[bb] - t7[aa];
                 if (dt > 0 && (pr->max_span == 0 || (uint64_t)dt <= pr->max_span))
-                {
                     avail = rnx_predict_rate(&calc, ref_vals[aa],
                         ref_vals[bb], dt, &pp);
-                }
             }
         }
 
@@ -1219,7 +1257,7 @@ static int soc2_plan_same_type(const struct rinex_data *data,
         for (kk = 0; kk < jj; ++kk)
         {
             const struct soc2_pred *kk_pred = &plans[kk].pred;
-            struct soc2_pred pred = {SRNX_PRED_VALUE, 0, 1, 1, 0, 0, 0};
+            struct soc2_pred pred = {.kind = SRNX_PRED_VALUE, .num = 1, .den = 1};
             double est;
 
             if (sv->start[kk] < 0 || !soc2_same_type(code, p_sys->obs[kk]))
@@ -1275,7 +1313,7 @@ static int soc2_plan_sv(const struct rinex_data *data,
     int epo2, int64_t *t7, struct soc2_plan *plans)
 {
     int64_t ticks = epo2 ? RNX_TICKS_PER_SEC_E12 : RNX_TICKS_PER_SEC_E7;
-    int64_t t0_e7 = data->epoch_used ? rnx_epoch_time_e7(&data->epoch[0]) : 0;
+    __int128 t0_ps = data->epoch_used ? rnx_epoch_time_ps(&data->epoch[0]) : 0;
     int count = sv->obs_used, n_obs = p_sys->n_obs;
     char sys = sv->id[0];
     int *present;
@@ -1290,7 +1328,7 @@ static int soc2_plan_sv(const struct rinex_data *data,
     {
         int ei;
         for (ei = sv->when[jj].start; ei < sv->when[jj].end; ++ei)
-            t7[kk++] = rnx_epoch_ticks(&data->epoch[ei], epo2, t0_e7);
+            t7[kk++] = rnx_epoch_ticks(&data->epoch[ei], epo2, t0_ps);
     }
 
     for (jj = 0; jj < n_obs; ++jj)
@@ -1388,6 +1426,176 @@ static int soc2_plan_sv(const struct rinex_data *data,
     return soc2_plan_same_type(data, sv, p_sys, glo_chan, t7, plans);
 }
 
+/* ---- Input files (shared) ---- */
+
+/** Opens an SRNX input, by name if it is a plain file.
+ *
+ * \param[in] input_name Input name, or "-" for stdin.
+ * \param[in] input Stream with all of the (decompressed) input.
+ * \param[in] decompressed Nonzero if the named file is compressed.
+ * \param[out] p_srnx Receives the reader, which the caller must close even
+ *   after an error.
+ * \returns Zero on success, else an error code.
+ */
+static int open_srnx_input(const char input_name[],
+    const struct rinex_stream *input, int decompressed,
+    struct srnx_reader **p_srnx)
+{
+    if (!decompressed && strcmp(input_name, "-") != 0)
+        return srnx_open(p_srnx, input_name, SRNX_OPEN_UNCHECKED);
+    return srnx_reset(p_srnx) ? srnx_open_buffer(*p_srnx, input->buffer,
+        input->size, SRNX_OPEN_UNCHECKED) : ENOMEM;
+}
+
+/** Checks whether an SRNX input has flag-1 epochs in EVTF.  They might be
+ * ordinary epochs in the output, which would make it worth re-encoding
+ * whatever its version.  Parameters are as for open_srnx_input(), except
+ * that this reads the rest of \a input if it needs to.
+ *
+ * \returns Nonzero if so.  Problems with the file count as "no": loading it
+ *   will report them.
+ */
+static int has_old_restarts(const char input_name[],
+    struct rinex_stream *input, int decompressed)
+{
+    struct srnx_reader *srnx = NULL;
+    const char *header, *text = NULL;
+    size_t header_len, text_len;
+    unsigned int last_size, req = BLOCK_SIZE;
+    uint64_t index;
+    int res, version, found = 0;
+
+    if (decompressed || !strcmp(input_name, "-"))
+    {
+        do
+        {
+            last_size = input->size;
+            req = req > (unsigned int)INT_MAX / 2 ? (unsigned int)INT_MAX : req * 2;
+            if (input->advance(input, req, 0))
+                return 0;
+        } while (input->size > last_size);
+    }
+
+    res = open_srnx_input(input_name, input, decompressed, &srnx);
+    if (!res)
+        res = srnx_get_header(srnx, &header, &header_len);
+    if (!res)
+    {
+        version = (int)strtol(header, NULL, 10);
+        while (!found
+            && !srnx_next_special_event(srnx, &text, &text_len, &index))
+            found = rnx_event_is_restart(text, text_len, version);
+    }
+    srnx_close(srnx);
+    return found;
+}
+
+/** input_file is an open input and what the start of it says. */
+struct input_file
+{
+    /** Name of the file, or "-" for stdin. */
+    const char *name;
+
+    /** The file itself. */
+    struct rinex_stream *stream;
+
+    /** Decompresses \a stream, or NULL if that is not compressed. */
+    struct rinex_stream *decomp;
+
+    /** Whichever of the above has the uncompressed data. */
+    struct rinex_stream *input;
+
+    /** Nonzero for SRNX. */
+    int is_srnx;
+
+    /** SRNX version. */
+    int major, minor;
+};
+
+/** Opens \a name ("-" for stdin), and reads just enough to recognize SRNX,
+ * including versions that this library cannot decode.
+ *
+ * \param[out] in Receives the open file, which the caller must pass to
+ *   close_input() even after an error.  If the file could not be opened,
+ *   in->stream is NULL.
+ * \returns NULL on success, else an error message.
+ */
+static const char *open_input(struct input_file *in, const char name[])
+{
+    const char *err, *program;
+    int res;
+
+    memset(in, 0, sizeof *in);
+    in->name = name;
+    in->stream = strcmp(name, "-") ? rinex_mmap_stream(name)
+        : rinex_stdin_stream();
+    if (!in->stream)
+        return strerror(errno);
+
+    /* Look past any compression for the SRNX header. */
+    in->input = in->stream;
+    res = in->stream->advance(in->stream, BLOCK_SIZE, 0);
+    program = res ? NULL : rnx_decompressor(in->stream);
+    if (program)
+    {
+        err = rnx_decomp_stream(&in->decomp, in->stream, program);
+        if (err)
+            return err;
+        in->input = in->decomp;
+        res = in->input->advance(in->input, BLOCK_SIZE, 0);
+    }
+    if (res)
+        return strerror(res);
+    in->is_srnx = !srnx_peek_version(in->input->buffer, in->input->size,
+        &in->major, &in->minor);
+    return NULL;
+}
+
+static void close_input(struct input_file *in)
+{
+    if (in->decomp)
+        in->decomp->destroy(in->decomp);
+    if (in->stream)
+        in->stream->destroy(in->stream);
+}
+
+/** Checks whether \a in is SRNX with flag-1 epochs in EVTF. */
+static int input_has_old_restarts(struct input_file *in)
+{
+    return in->is_srnx && in->major <= SRNX_MAX_MAJOR
+        && has_old_restarts(in->name, in->input, in->decomp != NULL);
+}
+
+/** Loads \a in, and decides how to store its flag-1 epochs.
+ *
+ * They normally become rows of \a data.  They stay as events, for EVTF
+ * chunks, if the file spans too long for EPO2.
+ *
+ * \param[in] in Open input.
+ * \param[in] old_restarts Result of input_has_old_restarts().
+ * \param[out] data Receives the contents.  Unless this fails, the caller
+ *   must pass it to rinex_settle_restarts().
+ * \param[out] keep_events Set to nonzero if flag-1 epochs stay as events.
+ * \returns NULL on success, else an error message.
+ */
+static const char *load_epochs(struct input_file *in, int old_restarts,
+    struct rinex_data *data, int *keep_events)
+{
+    const char *err;
+    int flags;
+
+    /* Uncompressed files load fastest by name (SRNX column by column, if
+     * there is no need for the text of flag-1 epochs). */
+    flags = in->is_srnx && !old_restarts ? 0 : RINEX_LOAD_RESTART_TEXT;
+    if (!in->decomp && strcmp(in->name, "-") != 0)
+        err = rinex_load_file_flags(in->name, data, flags);
+    else
+        err = rinex_load_flags(in->input, data, flags);
+    if (!err)
+        *keep_events = restarts_need_evtf(data);
+    return err;
+}
+
 #if !defined(RNX2SRNX_SEARCH)
 /* ============================================================
  * rnx2srnx: the real converter.  Writes an actual SRNX file.
@@ -1397,8 +1605,12 @@ static int soc2_plan_sv(const struct rinex_data *data,
 /* Output filename for cleanup on fatal error. */
 static const char *g_output_name;
 
-/* Nonzero (--socd) to write revision 1.0 SOCD chunks instead of SOC2. */
-static int g_use_socd;
+/* Which chunks to write observations in. */
+static enum
+{
+    FORMAT_SOC2, /* --soc2 */
+    FORMAT_SOCD  /* --socd */
+} g_format = FORMAT_SOC2;
 
 /* Nonzero (--recompress) to re-encode SRNX input even if it is already
  * the version that would be written. */
@@ -2545,7 +2757,7 @@ static size_t write_soc2_chunk(struct mmbuf *mm,
     const struct soc2_plan *plan, const int64_t *t7,
     const char *filename)
 {
-    static const struct soc2_pred none = {0, 0, 0, 1, 0, 0};
+    static const struct soc2_pred none = {.den = 1};
     struct wbuf payload, packed[2];
     const struct soc2_pred *pred[2];
     char obs_name[8];
@@ -2743,11 +2955,13 @@ static size_t write_epoc_chunk(struct mmbuf *mm, const struct rinex_data *data,
     }
 
     /* RLE-encode receiver clock offsets.
-     * Trailing zeros may be omitted.
+     * Trailing zeros may be omitted, unless a list of flag-1 epochs
+     * follows.
      */
     {
         int last_nonzero = data->epoch_used;
-        while (last_nonzero > 0
+        int restart = next_restart(data, 0);
+        while (restart == data->epoch_used && last_nonzero > 0
             && data->epoch[last_nonzero - 1].clock_offset == 0)
             last_nonzero--;
 
@@ -2762,6 +2976,13 @@ static size_t write_epoc_chunk(struct mmbuf *mm, const struct rinex_data *data,
             wbuf_sleb128(&payload, val);
             wbuf_uleb128(&payload, run - 1);
             ii += run;
+        }
+
+        /* List flag-1 epochs by the number of epochs before each one. */
+        for (ii = 0; restart < data->epoch_used; ii = restart + 1,
+            restart = next_restart(data, ii))
+        {
+            wbuf_uleb128(&payload, (uint64_t)(restart - ii));
         }
     }
 
@@ -2798,10 +3019,10 @@ static const char *rinex_header_start(const char *hdr, int len)
     return hdr;
 }
 
-/** Writes the SRNX header chunk, with minor version \a minor. Returns
+/** Writes the SRNX header chunk, for version \a major.\a minor. Returns
  * the offset (within \a mm) of the SDIR-offset field for later patching.
  */
-static size_t write_srnx_header(struct mmbuf *mm, int minor)
+static size_t write_srnx_header(struct mmbuf *mm, int major, int minor)
 {
     char payload[SRNX_PAYLOAD_SIZE];
     struct wbuf tmp;
@@ -2812,12 +3033,12 @@ static size_t write_srnx_header(struct mmbuf *mm, int minor)
     memset(payload, 0, sizeof payload);
 
     /* Build payload into a fixed-size buffer.
-     * Fields: major=1, minor=<minor>, chunk_digest=<g_chunk_digest_id>,
+     * Fields: major=<major>, minor=<minor>, chunk_digest=<g_chunk_digest_id>,
      * file_digest=<g_file_digest_id>, sdir_offset=0 (patched later), padding.
      */
     wbuf_init(&tmp);
-    wbuf_uleb128(&tmp, 1); /* major */
-    wbuf_uleb128(&tmp, (uint64_t)minor); /* 2 with EPO2, else 1 for SOC2 */
+    wbuf_uleb128(&tmp, (uint64_t)major); /* 2 with EPO2, else 1 */
+    wbuf_uleb128(&tmp, (uint64_t)minor); /* 1 for SOC2 without EPO2, else 0 */
     wbuf_uleb128(&tmp, (uint64_t)g_chunk_digest_id); /* chunk digest */
     wbuf_uleb128(&tmp, (uint64_t)g_file_digest_id); /* file digest */
     /* sdir_offset starts here; leave as zeros for patching */
@@ -2961,74 +3182,129 @@ static void append_file_digest(struct mmbuf *mm)
 
 /* ---- Main converter ---- */
 
-/** Decides whether to re-encode an SRNX input of version \a major.\a minor.
- *
- * \returns Non-zero, after reporting it, if the input is already at least
- *   the version this run would write and --recompress was not given.
- */
-static int srnx_already_current(const char input_name[], int major, int minor)
+/** Returns nonzero if any signal in \a data has a column to write. */
+static int has_columns(const struct rinex_data *data)
 {
-    int out_minor = g_use_socd ? 0 : 1;
+    int sys, ii, jj;
 
-    if (g_recompress || major < 1 || (major == 1 && minor < out_minor))
+    for (sys = 0; sys < 32; ++sys)
+    {
+        const struct rinex_system_data *p_sys = &data->sys[sys];
+        for (ii = p_sys->sv.start; ii < p_sys->sv.end; ++ii)
+        {
+            const struct rinex_satellite_data *sv = data->sv[ii];
+            for (jj = 0; sv && sv->obs_used > 0 && jj < p_sys->n_obs; ++jj)
+                if (sv->start[jj] >= 0)
+                    return 1;
+        }
+    }
+    return 0;
+}
+
+/** Decides whether to re-encode an SRNX input of version \a major.\a minor,
+ * going by its version alone (but see has_old_restarts()).
+ * Version 1.2 is how files with EPO2 were marked before that became
+ * version 2.0, so it is always older than what this program writes.
+ * Version 1.0 without observations is current for SOC2 too, which
+ * load_input() checks for.
+ *
+ * \returns Non-zero if the input is already at least the version this run
+ *   would write and --recompress was not given.
+ */
+static int srnx_already_current(int major, int minor)
+{
+    int out_minor = g_format == FORMAT_SOCD ? 0 : 1;
+
+    if (g_recompress || major < 1 || (major == 1
+        && (minor < out_minor || minor == 2)))
         return 0;
+    return 1;
+}
+
+/** Reports that SRNX input is current, and returns the exit status. */
+static int report_current(const char input_name[], int major, int minor)
+{
     fprintf(stderr, "%s is already SRNX %d.%d; use --recompress to"
         " re-encode it\n", strcmp(input_name, "-") ? input_name : "stdin",
         major, minor);
-    return 1;
+    return EXIT_ALREADY_CURRENT;
 }
 
 /** Loads \a input_name ("-" for stdin) into \a data, unless it is SRNX
  * that should not be re-encoded.  The SRNX version is read from the
  * start of the (decompressed) input, before decoding, so versions that
- * this library cannot decode are recognized too.
+ * this library cannot decode are recognized too.  See load_epochs() about
+ * flag-1 epochs.
  *
  * \returns Zero on success, EXIT_ALREADY_CURRENT if the input is SRNX
  *   that should not be re-encoded, or EXIT_FAILURE on error.
  */
 static int load_input(const char input_name[], struct rinex_data *data)
 {
-    struct rinex_stream *stream, *decomp = NULL, *input;
-    const char *err = NULL, *program;
-    int major, minor, res, status = 0;
+    struct input_file in;
+    const char *err;
+    int current, old_restarts, keep_events, status = 0;
 
-    stream = strcmp(input_name, "-") ? rinex_mmap_stream(input_name)
-        : rinex_stdin_stream();
-    if (!stream)
+    err = open_input(&in, input_name);
+    if (!in.stream)
     {
         fprintf(stderr, "Unable to open %s\n", input_name);
         return EXIT_FAILURE;
     }
-
-    /* Look past any compression for the SRNX header. */
-    input = stream;
-    res = stream->advance(stream, BLOCK_SIZE, 0);
-    program = res ? NULL : rnx_decompressor(stream);
-    if (program)
+    if (err)
+        goto out;
+    current = in.is_srnx && srnx_already_current(in.major, in.minor);
+    old_restarts = input_has_old_restarts(&in);
+    if (old_restarts)
+        current = 0;
+    if (current && in.major > SRNX_MAX_MAJOR)
     {
-        err = rnx_decomp_stream(&decomp, stream, program);
-        if (err)
+        status = report_current(input_name, in.major, in.minor);
+        goto out;
+    }
+
+    /* Load even a current file: one that this cannot read is not done. */
+    err = load_epochs(&in, old_restarts, data, &keep_events);
+    if (err)
+        goto out;
+    if (current)
+    {
+        free_rinex_data(data);
+        status = report_current(input_name, in.major, in.minor);
+        goto out;
+    }
+    if (!rnx_epoch_ps_span_ok(data->epoch, (size_t)data->epoch_used))
+    {
+        /* This must be version 1.x, which the input may be already. */
+        if (in.is_srnx && srnx_already_current(in.major, in.minor))
+        {
+            free_rinex_data(data);
+            status = report_current(input_name, in.major, in.minor);
             goto out;
-        input = decomp;
-        res = input->advance(input, BLOCK_SIZE, 0);
+        }
+        if (epochs_have_ps(data))
+        {
+            fprintf(stderr, "%s: epochs span too long for EPO2\n", input_name);
+            free_rinex_data(data);
+            status = EXIT_FAILURE;
+            goto out;
+        }
     }
-    if (res)
+    if (rinex_settle_restarts(data, keep_events))
     {
-        err = strerror(res);
+        free_rinex_data(data);
+        err = "allocation failed";
         goto out;
     }
-    if (!srnx_peek_version(input->buffer, input->size, &major, &minor)
-        && srnx_already_current(input_name, major, minor))
+    if (in.is_srnx && in.major == 1 && in.minor == 0 && !g_recompress
+        && g_format == FORMAT_SOC2 && !has_columns(data)
+        && !epochs_need_epo2(data))
     {
-        status = EXIT_ALREADY_CURRENT;
+        /* The output would be 1.0 again, because it has no SOC2 chunks. */
+        free_rinex_data(data);
+        status = report_current(input_name, in.major, in.minor);
         goto out;
     }
-
-    /* Uncompressed files load fastest by name (SRNX column by column). */
-    if (!decomp && strcmp(input_name, "-") != 0)
-        err = rinex_load_file(input_name, data);
-    else
-        err = rinex_load(input, data);
 
 out:
     if (err)
@@ -3036,9 +3312,7 @@ out:
         fprintf(stderr, "Unable to load %s: %s\n", input_name, err);
         status = EXIT_FAILURE;
     }
-    if (decomp)
-        decomp->destroy(decomp);
-    stream->destroy(stream);
+    close_input(&in);
     return status;
 }
 
@@ -3078,16 +3352,18 @@ static int rnx2srnx(const char input_name[], struct rinex_data *p_data,
     /* GLONASS frequency channels for SOC2 predictors. */
     soc2_parse_glo_chan(data.file_header, data.file_header_len, glo_chan);
 
-    /* Picosecond epoch times need an EPO2 chunk (and SRNX 1.2). */
-    epo2 = epochs_have_ps(&data);
+    /* SRNX 2.0 always uses EPO2, and SRNX 1.x never does. */
+    epo2 = epochs_need_epo2(&data);
     if (epo2 && !rnx_epoch_ps_span_ok(data.epoch, (size_t)data.epoch_used))
     {
         fprintf(stderr, "%s: epochs span too long for EPO2\n", input_name);
         status = 1; goto done;
     }
 
-    /* 1. Write SRNX header (with placeholder SDIR offset). */
-    sdir_field_offset = write_srnx_header(&mm, epo2 ? 2 : g_use_socd ? 0 : 1);
+    /* 1. Write SRNX header (with placeholder SDIR offset).  Only SOC2 chunks
+     * make a file 1.1. */
+    sdir_field_offset = write_srnx_header(&mm, epo2 ? 2 : 1,
+        !epo2 && g_format == FORMAT_SOC2 && has_columns(&data));
 
     /* 2. Write RHDR chunk (RINEX header only; skip any CRX preamble). */
     {
@@ -3131,7 +3407,7 @@ static int rnx2srnx(const char input_name[], struct rinex_data *p_data,
                 fprintf(stderr, "Out of memory\n");
                 status = 1; goto done;
             }
-            if (g_use_socd)
+            if (g_format == FORMAT_SOCD)
             {
                 for (jj = 0; jj < n_obs; ++jj)
                     socd_offsets[jj] = write_socd_chunk(&mm, &scratch, &data,
@@ -3298,15 +3574,18 @@ static int run_check(const char *input, const char *output)
 static void usage(FILE *out, const char *argv0)
 {
     fprintf(out, "Usage: %s [--chunk-digest=<id>] [--file-digest=<id>]\n"
-        "          [--max-sleb-run=<N>] [--socd] [--order-search=scan|guess]\n"
+        "          [--max-sleb-run=<N>] [--soc2|--socd] [--order-search=scan|guess]\n"
         "          [--order-margin=<percent|off>] [--pred-margin=<percent|off>] [--check]\n"
-        "          [--recompress] [--] <input.rnx|input.srnx|-> [output.srnx]\n"
+        "          [--recompress]\n"
+        "          [--] <input.rnx|input.srnx|-> [output.srnx]\n"
         "'-' as input reads from stdin and requires an explicit output name.\n"
         "An existing output file is never overwritten.\n"
         "SRNX input requires an explicit output name.  If it is already the\n"
         "  version that would be written (or newer), nothing is written and\n"
         "  the exit status is %d, unless --recompress is given.\n"
-        "--socd writes revision 1.0 SOCD chunks instead of SOC2.\n"
+        "--soc2 (the default) writes revision 1.1 SOC2 chunks, and --socd writes\n"
+        "  revision 1.0 SOCD chunks.  Files with picoseconds or flag-1 epochs are\n"
+        "  marked as 2.0.\n"
         "--order-search chooses how SOC2 delta orders are searched (default: guess).\n"
         "--order-margin=<percent|off> and --pred-margin=<percent|off> (default: 5)\n"
         "  skip delta orders, or SOC2 codings with or without a predictor, whose\n"
@@ -3361,9 +3640,9 @@ int main(int argc, char *argv[])
             do_check = 1;
             continue;
         }
-        if (!strcmp(arg, "--socd"))
+        if (!strcmp(arg, "--soc2") || !strcmp(arg, "--socd"))
         {
-            g_use_socd = 1;
+            g_format = arg[5] == '2' ? FORMAT_SOC2 : FORMAT_SOCD;
             continue;
         }
         if (!strcmp(arg, "--recompress"))
@@ -4096,7 +4375,8 @@ static size_t epoc_payload_bytes(const struct rinex_data *data, int epo2)
 
     {
         int last_nonzero = data->epoch_used;
-        while (last_nonzero > 0
+        int restart = next_restart(data, 0);
+        while (restart == data->epoch_used && last_nonzero > 0
             && data->epoch[last_nonzero - 1].clock_offset == 0)
             last_nonzero--;
         ii = 0;
@@ -4110,6 +4390,11 @@ static size_t epoc_payload_bytes(const struct rinex_data *data, int epo2)
             cbuf_sleb128(&wb, val);
             cbuf_uleb128(&wb, (uint64_t)(run - 1));
             ii += run;
+        }
+        for (ii = 0; restart < data->epoch_used; ii = restart + 1,
+            restart = next_restart(data, ii))
+        {
+            cbuf_uleb128(&wb, (uint64_t)(restart - ii));
         }
     }
     return wb.used;
@@ -4254,7 +4539,6 @@ struct file_ctx
     signed char glo_chan[100];
 };
 
-
 static void sig_cache_free(struct sig_cache *sc)
 {
     int ii;
@@ -4381,20 +4665,36 @@ static int soc2_prepare_sv(struct file_ctx *ctx, struct sv_cache *svc,
  * Returns 0 on success, -1 on error (message printed to stderr). */
 static int ctx_load(struct file_ctx *ctx, const char *filename)
 {
+    struct input_file in;
     const char *err;
-    int sys_idx;
+    int sys_idx, keep_events = 0;
     int sv_count = 0;
 
     memset(ctx, 0, sizeof *ctx);
     ctx->filename = strdup(filename);
 
-    err = rinex_load_file(filename, &ctx->data);
+    /* Store flag-1 epochs as rnx2srnx would. */
+    err = open_input(&in, filename);
+    if (!err)
+        err = load_epochs(&in, input_has_old_restarts(&in), &ctx->data,
+            &keep_events);
+    close_input(&in);
     if (err)
     {
         fprintf(stderr, "Unable to load %s: %s\n", filename, err);
         return -1;
     }
     ctx->loaded = 1;
+    if (keep_events && epochs_have_ps(&ctx->data))
+    {
+        fprintf(stderr, "%s: epochs span too long for EPO2\n", filename);
+        return -1;
+    }
+    if (rinex_settle_restarts(&ctx->data, keep_events))
+    {
+        fprintf(stderr, "Unable to load %s: allocation failed\n", filename);
+        return -1;
+    }
 
     ctx->chunk_digest_len = rnx_digest_length(g_chunk_digest_id);
     if (ctx->chunk_digest_len < 0) ctx->chunk_digest_len = 0;
@@ -4425,7 +4725,7 @@ static int ctx_load(struct file_ctx *ctx, const char *filename)
 
     /* Compute tuple-independent chunk sizes. */
     ctx->rhdr_bytes = rhdr_payload_bytes(&ctx->data);
-    ctx->epo2 = epochs_have_ps(&ctx->data);
+    ctx->epo2 = epochs_need_epo2(&ctx->data);
     if (ctx->epo2 && !rnx_epoch_ps_span_ok(ctx->data.epoch, (size_t)ctx->data.epoch_used))
     {
         fprintf(stderr, "%s: epochs span too long for EPO2\n", ctx->filename);

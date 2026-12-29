@@ -585,8 +585,8 @@ static int event_fixed(FILE *file, int64_t value, int decimals, int width)
     return fprintf(file, "%*s", width, field) < 0 ? -1 : 0;
 }
 
-/** Preserve exceptional observations as ordinary RINEX text, including
- * observations decoded from CRINEX. These records never enter SOCD. */
+/** Preserve cycle slip records (flag 6, and flag 1 if the caller asked
+ * for that) as ordinary RINEX text, including those decoded from CRINEX. These records never enter the columns. */
 static const char *observation_event(const struct rinex_parser *p, int version,
     char **text, int *text_len)
 {
@@ -856,6 +856,12 @@ const char *rinex_layout_event(struct rinex_layout *layout,
 
 const char *rinex_load(struct rinex_stream *stream, struct rinex_data *out)
 {
+    return rinex_load_flags(stream, out, 0);
+}
+
+const char *rinex_load_flags(struct rinex_stream *stream,
+    struct rinex_data *out, int flags)
+{
     struct rinex_parser *p = NULL;
     struct rinex_range *p_range;
     struct rinex_system_data *p_sys;
@@ -934,7 +940,10 @@ const char *rinex_load(struct rinex_stream *stream, struct rinex_data *out)
     /* Scan the records in the file. */
     while ((res = p->read(p)) > 0)
     {
-        if (p->epoch.flag != '0')
+        /* Flag 1 marks an ordinary epoch, the first after a restart, but
+         * the caller may want its text too. */
+        if (p->epoch.flag != '0'
+            && (p->epoch.flag != '1' || (flags & RINEX_LOAD_RESTART_TEXT)))
         {
             if (p->epoch.flag >= '1' && p->epoch.flag <= '6')
             {
@@ -989,7 +998,8 @@ const char *rinex_load(struct rinex_stream *stream, struct rinex_data *out)
                 ev->text_len = text_len;
                 ev->text = text;
             }
-            continue;
+            if (p->epoch.flag != '1')
+                continue;
         }
 
         /* Copy epoch timestamp, first growing out->epoch if needed. */
@@ -1124,7 +1134,116 @@ fail_errmsg:
     return errmsg;
 }
 
+/** Removes the text of flag-1 epochs from the events of \a data. */
+static void drop_restart_events(struct rinex_data *data)
+{
+    int ii, used = 0;
+
+    for (ii = 0; ii < data->event_used; ++ii)
+    {
+        if (rnx_event_is_restart(data->event[ii].text,
+            (size_t)data->event[ii].text_len, data->rinex_version))
+            free(data->event[ii].text);
+        else
+            data->event[used++] = data->event[ii];
+    }
+    data->event_used = used;
+}
+
+/** Removes from \a sv, one of the satellites of \a data, its observations
+ * at flag-1 epochs.  \a new_idx[] maps epochs to their new indices. */
+static void drop_restart_obs(struct rinex_data *data,
+    struct rinex_satellite_data *sv, int n_obs, const int *new_idx)
+{
+    int ii, jj, ei, from = 0, to = 0, n_when = 0;
+
+    for (ii = 0; ii < sv->when_used; ++ii)
+    {
+        struct rinex_range range = sv->when[ii];
+
+        for (ei = range.start; ei < range.end; ++ei, ++from)
+        {
+            if (data->epoch[ei].flag == '1')
+                continue;
+            for (jj = 0; jj < n_obs; ++jj)
+            {
+                int start = sv->start[jj];
+                if (start < 0)
+                    continue;
+                data->obs[start + to] = data->obs[start + from];
+                data->lli[start + to] = data->lli[start + from];
+                data->ssi[start + to] = data->ssi[start + from];
+            }
+            ++to;
+
+            /* This never has more ranges than were read so far. */
+            if (!n_when || sv->when[n_when - 1].end != new_idx[ei])
+                sv->when[n_when++].start = new_idx[ei];
+            sv->when[n_when - 1].end = new_idx[ei] + 1;
+        }
+    }
+    sv->when_used = n_when;
+    sv->obs_used = to;
+
+    /* A signal without any values or indicators has no column. */
+    for (jj = 0; jj < n_obs; ++jj)
+    {
+        int start = sv->start[jj];
+        for (ii = 0; start >= 0 && ii < to; ++ii)
+            if (data->obs[start + ii] != INT64_MIN
+                || data->lli[start + ii] != ' ' || data->ssi[start + ii] != ' ')
+                break;
+        if (ii == to)
+            sv->start[jj] = -1;
+    }
+}
+
+int rinex_settle_restarts(struct rinex_data *data, int as_events)
+{
+    int *new_idx;
+    int ii, sys, used = 0;
+
+    if (!as_events)
+    {
+        drop_restart_events(data);
+        return 0;
+    }
+
+    /* new_idx[] counts the epochs to keep before each old index. */
+    new_idx = malloc(((size_t)data->epoch_used + 1) * sizeof *new_idx);
+    if (!new_idx)
+        return ENOMEM;
+    for (ii = 0; ii < data->epoch_used; ++ii)
+    {
+        new_idx[ii] = used;
+        used += data->epoch[ii].flag != '1';
+    }
+    new_idx[ii] = used;
+
+    for (sys = 0; sys < 32; ++sys)
+    {
+        const struct rinex_system_data *p_sys = &data->sys[sys];
+        for (ii = p_sys->sv.start; ii < p_sys->sv.end; ++ii)
+            if (data->sv[ii])
+                drop_restart_obs(data, data->sv[ii], p_sys->n_obs, new_idx);
+    }
+    for (ii = 0; ii < data->event_used; ++ii)
+        data->event[ii].epoch_index = new_idx[data->event[ii].epoch_index];
+    for (ii = 0; ii < data->epoch_used; ++ii)
+        if (data->epoch[ii].flag != '1')
+            data->epoch[new_idx[ii]] = data->epoch[ii];
+    data->epoch_used = used;
+    free(new_idx);
+    return 0;
+}
+
 const char *rinex_load_file(const char *filename, struct rinex_data *out)
+{
+    return rinex_load_file_flags(filename, out, 0);
+}
+
+const char *rinex_load_file_flags(const char *filename, struct rinex_data *out,
+    int flags)
 {
     struct rinex_stream *stream;
     const char *err;
@@ -1135,7 +1254,8 @@ const char *rinex_load_file(const char *filename, struct rinex_data *out)
     fd = open(filename, O_RDONLY);
     if (fd < 0)
         return strerror(errno);
-    if (read(fd, magic, 4) == 4 && !memcmp(magic, "SRNX", 4))
+    /* Loading SRNX by column is faster, but supports no flags. */
+    if (!flags && read(fd, magic, 4) == 4 && !memcmp(magic, "SRNX", 4))
     {
         static char msgbuf[300];
         close(fd);
@@ -1146,11 +1266,11 @@ const char *rinex_load_file(const char *filename, struct rinex_data *out)
     }
     close(fd);
 
-    /* Not SRNX; try loading as RINEX/CRX. */
+    /* Load it one epoch at a time. */
     stream = rinex_mmap_stream(filename);
     if (!stream)
         return "unable to open file";
-    err = rinex_load(stream, out);
+    err = rinex_load_flags(stream, out, flags);
     stream->destroy(stream);
     return err;
 }

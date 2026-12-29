@@ -4,7 +4,7 @@
  *
  * Checks that the RINEX and CRINEX 3.1 parsers read the optional extra
  * digits of an epoch's seconds, that rnx2srnx writes an EPO2 chunk (and
- * SRNX 1.2) only when some epoch has them, that SRNX readers and srnx2rnx
+ * SRNX 2.0) only when some epoch has them, that SRNX readers and srnx2rnx
  * give them back, that SOC2 rate predictors count picoseconds with EPO2,
  * and that the EPO2 decoder checks its input.
  */
@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <tap.h>
 
@@ -132,6 +133,8 @@ static const char *plain_path = "test_picosec_plain.rnx";
 static const char *srnx_path = "test_picosec.srnx";
 static const char *socd_path = "test_picosec_socd.srnx";
 static const char *raw_path = "test_picosec_raw.srnx";
+static const char *v12_path = "test_picosec_v12.srnx";
+static const char *new_path = "test_picosec_new.srnx";
 static const char *back_path = "test_picosec_back.rnx";
 static const char *rate_path = "test_picosec_rate.rnx";
 static const char *bad_path = "test_picosec_bad.rnx";
@@ -393,9 +396,9 @@ static int same_epochs(const struct rinex_data *aa, const struct rinex_data *bb,
     return 1;
 }
 
-/* Checks the SRNX minor version and epoch chunk of \a path. */
-static void check_layout(const char *path, int minor, const char *fourcc,
-    const char *what)
+/* Checks the SRNX version and epoch chunk of \a path. */
+static void check_layout(const char *path, int major, int minor,
+    const char *fourcc, const char *what)
 {
     unsigned char *buf;
     size_t len;
@@ -410,9 +413,9 @@ static void check_layout(const char *path, int minor, const char *fourcc,
     other = !strcmp(fourcc, "EPO2")
         ? find_chunk(buf, len, "EPOC") != 0
         : find_chunk(buf, len, "EPO2") != 0;
-    ok(len > 7 && buf[5] == 1 && buf[6] == minor
+    ok(len > 7 && buf[5] == major && buf[6] == minor
         && find_chunk(buf, len, fourcc) && !other,
-        "%s: SRNX 1.%d with %s", what, minor, fourcc);
+        "%s: SRNX %d.%d with %s", what, major, minor, fourcc);
     free(buf);
 }
 
@@ -434,15 +437,38 @@ static void test_srnx(void)
     unlink(srnx_path);
     res = run("\"" RNX2SRNX_PATH "\" %s %s", ps_path, srnx_path);
     ok(res == 0, "rnx2srnx converts picosecond epochs");
-    check_layout(srnx_path, 2, "EPO2", "SOC2 output");
+    check_layout(srnx_path, 2, 0, "EPO2", "SOC2 output");
     unlink(socd_path);
     res = run("\"" RNX2SRNX_PATH "\" --socd %s %s", ps_path, socd_path);
     ok(res == 0, "rnx2srnx --socd converts picosecond epochs");
-    check_layout(socd_path, 2, "EPO2", "SOCD output");
+    check_layout(socd_path, 2, 0, "EPO2", "SOCD output");
     unlink(raw_path);
     res = run("\"" RNX2SRNX_PATH "\" --chunk-digest=0 --file-digest=0 %s %s",
         ps_path, raw_path);
     ok(res == 0, "rnx2srnx converts picosecond epochs without digests");
+
+    /* EPO2 files used to be marked as version 1.2. */
+    out = read_file(raw_path, &len);
+    if (!out)
+        BAIL_OUT("cannot read %s", raw_path);
+    out[5] = 1;
+    out[6] = 2;
+    write_file(v12_path, out, len);
+    free(out);
+    res = srnx_load(v12_path, &loaded);
+    ok(res == 0 && same_epochs(&text, &loaded, 1) && same_data(&text, &loaded),
+        "EPO2 file marked 1.2 matches the text");
+    if (res == 0)
+        free_rinex_data(&loaded);
+    unlink(new_path);
+    res = run("\"" RNX2SRNX_PATH "\" %s %s", v12_path, new_path);
+    ok(res == 0, "rnx2srnx re-encodes SRNX 1.2");
+    check_layout(new_path, 2, 0, "EPO2", "re-encoded SRNX 1.2");
+    res = run("\"" RNX2SRNX_PATH "\" %s %s.2 2>/dev/null", new_path, new_path);
+    ok(WIFEXITED(res) && WEXITSTATUS(res) == 2,
+        "rnx2srnx leaves SRNX 2.0 alone");
+    unlink(v12_path);
+    unlink(new_path);
 
     res = srnx_load(srnx_path, &loaded);
     ok(res == 0, "load EPO2 file (%s)", res ? loaded.error : "ok");
@@ -506,7 +532,7 @@ static void test_srnx(void)
     unlink(srnx_path);
     res = run("\"" RNX2SRNX_PATH "\" %s %s", plain_path, srnx_path);
     ok(res == 0, "rnx2srnx converts epochs without picoseconds");
-    check_layout(srnx_path, 1, "EPOC", "output without picoseconds");
+    check_layout(srnx_path, 1, 1, "EPOC", "output without picoseconds");
     err = rinex_load_file(plain_path, &plain_text);
     res = err ? -1 : srnx_load(srnx_path, &loaded);
     ok(res == 0 && same_epochs(&plain_text, &loaded, 0)
@@ -574,8 +600,8 @@ static void test_rate_predictor(void)
     if (err)
         return;
     unlink(raw_path);
-    res = run("\"" RNX2SRNX_PATH "\" --chunk-digest=0 --file-digest=0 %s %s",
-        rate_path, raw_path);
+    res = run("\"" RNX2SRNX_PATH "\" --soc2 --chunk-digest=0 --file-digest=0"
+        " %s %s", rate_path, raw_path);
     ok(res == 0, "rnx2srnx converts jittered picosecond epochs");
     res = srnx_load(raw_path, &loaded);
     ok(res == 0 && same_epochs(&text, &loaded, 1) && same_data(&text, &loaded),
@@ -769,6 +795,55 @@ static void test_epo2_decoding(void)
     free(epochs);
 }
 
+/* The list of flag-1 epochs that may follow the clock offsets in EPO2. */
+static void test_restart_list(void)
+{
+    /* Each is a full set of five clock offsets, and then a list. */
+    static const struct
+    {
+        const char *what;
+        int size;
+        unsigned char bytes[8];
+        const char *flags; /* NULL if invalid */
+    } cases[] = {
+        { "no list", 2, {0, 4}, "00000" },
+        { "first epoch", 3, {0, 4, 0}, "10000" },
+        { "last epoch", 3, {0, 4, 4}, "00001" },
+        { "gaps", 4, {0, 4, 1, 1}, "01010" },
+        { "every epoch", 7, {0, 4, 0, 0, 0, 0, 0}, "11111" },
+        { "index past the end", 3, {0, 4, 5}, NULL },
+        { "gap past the end", 4, {0, 4, 1, 3}, NULL },
+        { "too many entries", 8, {0, 4, 0, 0, 0, 0, 0, 0}, NULL },
+        { "truncated entry", 3, {0, 4, 0x80}, NULL },
+    };
+    unsigned char payload[64];
+    struct rinex_epoch *epochs = NULL;
+    size_t count = 0, size, ii, jj;
+    int res, good;
+
+    size = one_span(payload, 5, -30, 20241001, 0);
+    for (ii = 0; ii < sizeof cases / sizeof cases[0]; ++ii)
+    {
+        memcpy(payload + size, cases[ii].bytes, (size_t)cases[ii].size);
+        res = decode_epo2(payload, size + (size_t)cases[ii].size, &epochs, &count);
+        if (cases[ii].flags)
+        {
+            good = res == 0 && count == 5;
+            for (jj = 0; good && jj < 5; ++jj)
+                good = epochs[jj].flag == cases[ii].flags[jj] && !epochs[jj].has_ps;
+        }
+        else
+            good = res == SRNX_CORRUPT;
+        ok(good, "EPO2 flag-1 list: %s (res %d)", cases[ii].what, res);
+    }
+
+    /* EPOC has no such list. */
+    memcpy(payload + size, "\0\4\0", 3);
+    res = decode_epochs("EPOC", payload, size + 3, &epochs, &count);
+    ok(res == SRNX_CORRUPT, "EPOC with a flag-1 list is rejected (res %d)", res);
+    free(epochs);
+}
+
 int main(void)
 {
     test_parsers();
@@ -776,6 +851,7 @@ int main(void)
     test_rate_predictor();
     test_epo2_decoding();
     test_span_carry();
+    test_restart_list();
 
     remove(ps_path);
     remove(crx_path);

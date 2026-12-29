@@ -273,7 +273,7 @@ int main(void)
 
     /* --- rnx2srnx: SRNX input. --- */
     {
-        static const char v12_header[] = "SRNX\x10\x01\x02";
+        static const char new_header[] = "SRNX\x10\x03\x00";
         char cmd[1024];
         long old_size;
         FILE *f;
@@ -332,35 +332,35 @@ int main(void)
             "rnx2srnx --recompress keeps the same encoding");
 
         /* A newer version than the library decodes is still current. */
-        f = fopen("test_bin_v12.srnx", "wb");
+        f = fopen("test_bin_new.srnx", "wb");
         if (f)
         {
-            fwrite(v12_header, 1, sizeof v12_header - 1, f);
+            fwrite(new_header, 1, sizeof new_header - 1, f);
             fclose(f);
         }
-        remove("test_bin_v12b.srnx");
+        remove("test_bin_new2.srnx");
         snprintf(cmd, sizeof cmd,
-            "%s test_bin_v12.srnx test_bin_v12b.srnx 2>/dev/null",
+            "%s test_bin_new.srnx test_bin_new2.srnx 2>/dev/null",
             RNX2SRNX_PATH);
         res = system(cmd);
         ok(WIFEXITED(res) && WEXITSTATUS(res) == 2,
             "rnx2srnx exits 2 for SRNX newer than it decodes");
-        snprintf(cmd, sizeof cmd, "%s - test_bin_v12b.srnx"
-            " < test_bin_v12.srnx 2>/dev/null", RNX2SRNX_PATH);
+        snprintf(cmd, sizeof cmd, "%s - test_bin_new2.srnx"
+            " < test_bin_new.srnx 2>/dev/null", RNX2SRNX_PATH);
         res = system(cmd);
         ok(WIFEXITED(res) && WEXITSTATUS(res) == 2,
             "rnx2srnx exits 2 for newer SRNX on stdin");
-        snprintf(cmd, sizeof cmd, "%s --recompress test_bin_v12.srnx"
-            " test_bin_v12b.srnx 2>/dev/null", RNX2SRNX_PATH);
+        snprintf(cmd, sizeof cmd, "%s --recompress test_bin_new.srnx"
+            " test_bin_new2.srnx 2>/dev/null", RNX2SRNX_PATH);
         res = system(cmd);
         ok(WIFEXITED(res) && WEXITSTATUS(res) == 1
-            && file_size("test_bin_v12b.srnx") == -1,
+            && file_size("test_bin_new2.srnx") == -1,
             "rnx2srnx --recompress fails on newer SRNX, writing nothing");
 
         remove("test_bin_v10.srnx");
         remove("test_bin_v11.srnx");
         remove("test_bin_v11b.srnx");
-        remove("test_bin_v12.srnx");
+        remove("test_bin_new.srnx");
     }
 
     /* --- srnx2rnx: format_observation() at the F14.3 boundary. --- */
@@ -883,7 +883,7 @@ int main(void)
         output = slurp(out_path);
         ok(res != 0 && output
             && count_lines_with(output, "obs differ") == 2
-            && count_lines_with(output, "event at 20200707 0000 30.0000000"
+            && count_lines_with(output, "epoch 20200707 0000 30.0000000"
                 " sat G01 obs differ") == 1
             && count_lines_with(output, "event at 20200707 0001 0.0000000"
                 " sat G01 obs differ") == 1

@@ -1,11 +1,17 @@
-/** Complete exceptional epochs survive EVTF without entering SOCD. */
+/** Special events and cycle slip records survive EVTF without entering the
+ * observation columns, which hold the epochs after a restart (flag 1). */
 #include "rinex/rinex.h"
 #include "rinex/rinex_load.h"
 #include "rinex/srnx.h"
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <tap.h>
+#include <unistd.h>
 #include "bin/at012000_20d.h"
 #include "bin/abmf00glp_crx.h"
 
@@ -208,8 +214,8 @@ static void compare(const char *input, const char *output)
             for (jj = 0; jj < n_obs; ++jj)
             {
                 int x = pa->sats[ii].obs_0 + jj, y = pb->sats[match].obs_0 + jj;
-                /* Ordinary SOCD omits missing fields; EVTF keeps their indicators. */
-                if (pa->epoch.flag == '0'
+                /* Columns omit missing fields; EVTF keeps their indicators. */
+                if (pa->epoch.flag != '6'
                     && (pa->obs[x] == 0 || pa->obs[x] == INT64_MIN)
                     && pa->lli[x] == ' '
                     && (pb->obs[y] == 0 || pb->obs[y] == INT64_MIN)
@@ -224,8 +230,37 @@ static void compare(const char *input, const char *output)
     pa->destroy(pa); pb->destroy(pb); a->destroy(a); b->destroy(b);
 }
 
+/** Reads up to \a size - 1 bytes of \a name, and adds a NUL. */
+static size_t read_bytes(const char *name, unsigned char *bytes, size_t size)
+{
+    FILE *file = fopen(name, "rb");
+    size_t len = file ? fread(bytes, 1, size - 1, file) : 0;
+
+    if (file)
+        fclose(file);
+    bytes[len] = '\0';
+    return len;
+}
+
+/** Whether a command's output contains \a want. */
+static int output_has(const char *cmd, const char *want)
+{
+    unsigned char bytes[8192];
+    char full[2100];
+
+    snprintf(full, sizeof full, "%s >evtf_output.txt 2>&1", cmd);
+    if (system(full) < 0)
+        BAIL_OUT("cannot run %s", cmd);
+    read_bytes("evtf_output.txt", bytes, sizeof bytes);
+    remove("evtf_output.txt");
+    return strstr((char *)bytes, want) != NULL;
+}
+
 /* Extra rnx2srnx options (such as --socd), from the command line. */
 static const char *g_convert_args = "";
+
+/* Options to make files like those of older versions. */
+static const char *g_old_args = "--soc2";
 
 static void roundtrip(const char *input, int expected_epochs, int expected_events)
 {
@@ -243,7 +278,7 @@ static void roundtrip(const char *input, int expected_epochs, int expected_event
     ok(result == 0, "load SRNX columns and events");
     if (result) BAIL_OUT("SRNX load failed");
     ok(data.epoch_used == expected_epochs && data.event_used == expected_events,
-        "only flag-0 epochs enter EPOC (%d); EVTF holds %d records",
+        "flag-0 and flag-1 epochs are rows (%d); EVTF holds %d records",
         data.epoch_used, data.event_used);
     free_rinex_data(&data);
     compare(input, srnx);
@@ -286,7 +321,7 @@ static void write_text(int version, int only_events)
     fprintf(file, "%-60sEND OF HEADER\n", "");
     for (rec = 0; rec < flags; ++rec)
     {
-        int flag = mixed[rec], n_sats = flag == 4 ? 1 : 13;
+        int flag = only_events ? 6 : mixed[rec], n_sats = flag == 4 ? 1 : 13;
         if (version == 2)
         {
             fprintf(file, " 20  7 18  0  0  %1d.0000000  %d%3d", rec / 4, flag, n_sats);
@@ -348,7 +383,7 @@ static void test_crx(unsigned char *bytes, size_t length, int version)
     if (!file) BAIL_OUT("cannot write CRINEX fixture");
     fwrite(copy, 1, length, file);
     fclose(file);
-    roundtrip("evtf_test.crx", 0, version == 2 ? 3 : 4);
+    roundtrip("evtf_test.crx", version == 2 ? 3 : 4, 0);
     free(copy);
     remove("evtf_test.crx");
 }
@@ -429,17 +464,429 @@ static void test_new_code(void)
     remove("evtf_test.rnx");
 }
 
+/** Returns the start of the chunk after the one at \a pos. */
+static const unsigned char *next_chunk(const unsigned char *pos)
+{
+    size_t len = 0;
+    int shift = 0;
+
+    pos += 4;
+    do
+        len |= (size_t)(*pos & 127) << shift, shift += 7;
+    while (*pos++ & 128);
+    return pos + len;
+}
+
+/** Writes evtf_old.srnx: the \a len bytes of SRNX 1.x (without digests) at
+ * \a bytes, plus the flag-1 record \a record after \a index epochs.  Omits
+ * SDIR, because its offsets would be wrong. */
+static void write_old_file(unsigned char *bytes, size_t len, const char *record,
+    int index)
+{
+    const unsigned char *pos, *end;
+    FILE *file = fopen("evtf_old.srnx", "wb");
+
+    if (!file)
+        BAIL_OUT("cannot write old file");
+    memset(bytes + 9, 0, bytes[4] - 4);
+    for (pos = bytes; pos < bytes + len; pos = end)
+    {
+        end = next_chunk(pos);
+        if (memcmp(pos, "SDIR", 4))
+            fwrite(pos, 1, (size_t)(end - pos), file);
+        if (!memcmp(pos, "EPOC", 4))
+            fprintf(file, "EVTF%c%c%s", (int)strlen(record) + 1, index, record);
+    }
+    fclose(file);
+}
+
+/** Runs a command, discarding its output.  Returns its exit status. */
+static int run_status(const char *cmd)
+{
+    char full[2100];
+    int res;
+
+    snprintf(full, sizeof full, "%s >/dev/null 2>&1", cmd);
+    res = system(full);
+    return WIFEXITED(res) ? WEXITSTATUS(res) : -1;
+}
+
+/** Checks that rnx2srnx_search counts as many bytes for \a input as
+ * rnx2srnx writes with the same block sizes. */
+static void check_estimate(const char *input, const char *what)
+{
+    int socd = !strcmp(g_old_args, "--socd");
+    char cmd[2048], want[300];
+    struct stat st;
+
+    remove("evtf_size.srnx");
+    snprintf(cmd, sizeof cmd, "\"%s\" %s --recompress --order-search=scan"
+        " --pred-margin=off %s evtf_size.srnx", RNX2SRNX_PATH,
+        g_old_args, input);
+    if (run_status(cmd) || stat("evtf_size.srnx", &st))
+        BAIL_OUT("cannot convert %s", input);
+    snprintf(cmd, sizeof cmd, "\"%s\" %s --order-search=scan"
+        " --pred-margin=off --tuple=%s %s", RNX2SRNX_SEARCH_PATH,
+        socd ? "" : "--soc2 --max-block=2048",
+        socd ? "8,16,24,32,40,48,112" : "8,24,56,144,240,640,2048", input);
+    snprintf(want, sizeof want, "\t%lld\n", (long long)st.st_size);
+    ok(output_has(cmd, want), "%s: search estimates %lld bytes", what,
+        (long long)st.st_size);
+    remove("evtf_size.srnx");
+}
+
+/** Checks that re-encoding evtf_old.srnx, which holds the flag-1 record
+ * \a record with indicators for a blank observation, makes it an ordinary
+ * epoch that still has them. */
+static void check_indicators(int version, const char *record)
+{
+    static const struct
+    {
+        const char *what, *args, *redirect;
+    } cases[] = {
+        { "automatic", "", "" },
+        { "automatic, from stdin", "", "<" },
+        { "--recompress", "--recompress", "" },
+        { "--soc2", "--soc2", "" },
+        { "--socd", "--socd", "" },
+    };
+    unsigned char bytes[16];
+    char cmd[2048];
+    size_t ii;
+    int res;
+
+    for (ii = 0; ii < sizeof cases / sizeof cases[0]; ++ii)
+    {
+        remove("evtf_new.srnx");
+        snprintf(cmd, sizeof cmd, cases[ii].redirect[0]
+            ? "\"%s\" %s - evtf_new.srnx <evtf_old.srnx"
+            : "\"%s\" %s evtf_old.srnx evtf_new.srnx",
+            RNX2SRNX_PATH, cases[ii].args);
+        res = run_status(cmd);
+        ok(res == 0, "v%d: indicators, %s: status %d", version,
+            cases[ii].what, res);
+        read_bytes("evtf_new.srnx", bytes, sizeof bytes);
+        snprintf(cmd, sizeof cmd, "\"%s\" evtf_new.srnx -", SRNX2RNX_PATH);
+        ok(bytes[5] == 2 && output_has(cmd, record),
+            "v%d: SRNX 2.0 output keeps the indicators", version);
+        snprintf(cmd, sizeof cmd, "\"%s\" evtf_old.srnx evtf_new.srnx",
+            RNXCMP_PATH);
+        ok(run_status(cmd) == 0, "v%d: rnxcmp finds no difference", version);
+    }
+    remove("evtf_new.srnx");
+}
+
+/** Before SRNX 2.0, a flag-1 record was RINEX text in EVTF.  Makes such a
+ * file, and checks that it loads, and is re-encoded, with that record as
+ * an ordinary epoch. */
+static void test_old_restart(int version)
+{
+    static const char v2[][160] = {
+        " 24 10  1  0  0  0.0000000  0  1G01\n  20001000.000 6 100005000.000 6\n",
+        " 24 10  1  0  0  1.0000000  1  2G01G02\n  20001001.000 6 100000005.00016\n  20002001.000 6\n",
+        " 24 10  1  0  0  2.0000000  0  1G01\n  20001002.000 6 100000010.000 6\n",
+    };
+    static const char v3[][160] = {
+        "> 2024 10 01 00 00  0.0000000  0  1\nG01  20001000.000 6 100005000.000 6\n",
+        "> 2024 10 01 00 00  1.0000000  1  2\nG01  20001001.000 6 100000005.00016\nG02  20002001.000 6\n",
+        "> 2024 10 01 00 00  2.0000000  0  1\nG01  20001002.000 6 100000010.000 6\n",
+    };
+    /* Like the second record, but with indicators for a blank L1. */
+    static const char *const blank[] = {
+        " 24 10  1  0  0  1.0000000  1  1G01\n  20001001.000 6              16\n",
+        "> 2024 10 01 00 00  1.0000000  1  1\nG01  20001001.000 6              16\n",
+    };
+    const char (*rec)[160] = version == 2 ? v2 : v3;
+    unsigned char bytes[4096];
+    const unsigned char *pos;
+    char header[300], text[1024], cmd[2048];
+    struct rinex_data data;
+    size_t len;
+    int ii, res;
+
+    snprintf(header, sizeof header, "%9.2f%11s%-20s%-20s%s\n%-60s%s\n%-60s%s\n",
+        version == 2 ? 2.11 : 3.04, "", "OBSERVATION DATA", "G", "RINEX VERSION / TYPE",
+        version == 2 ? "     2    C1    L1" : "G    2 C1C L1C",
+        version == 2 ? "# / TYPES OF OBSERV" : "SYS / # / OBS TYPES",
+        "", "END OF HEADER");
+    snprintf(text, sizeof text, "%s%s%s", header, rec[0], rec[2]);
+    write_file("evtf_base.rnx", text);
+    snprintf(text, sizeof text, "%s%s%s%s", header, rec[0], rec[1], rec[2]);
+    write_file("evtf_test.rnx", text);
+
+    remove("evtf_base.srnx");
+    snprintf(cmd, sizeof cmd, "\"%s\" %s --chunk-digest=0 --file-digest=0"
+        " evtf_base.rnx evtf_base.srnx", RNX2SRNX_PATH, g_old_args);
+    if (system(cmd))
+        BAIL_OUT("cannot convert base file");
+    len = read_bytes("evtf_base.srnx", bytes, sizeof bytes);
+    if (!len || len == sizeof bytes - 1)
+        BAIL_OUT("cannot read base file");
+    ok(bytes[5] == 1, "v%d: a file without restarts is still SRNX 1.x", version);
+
+    /* srnx2rnx writes a record from EVTF as it is. */
+    write_old_file(bytes, len, blank[version - 2], 1);
+    snprintf(cmd, sizeof cmd, "\"%s\" evtf_old.srnx -", SRNX2RNX_PATH);
+    ok(output_has(cmd, blank[version - 2]),
+        "v%d: srnx2rnx keeps indicators of blank observations", version);
+    check_indicators(version, blank[version - 2]);
+    check_estimate("evtf_old.srnx", "restart with indicators");
+    write_old_file(bytes, len, rec[1], 1);
+    check_estimate("evtf_old.srnx", "restart moved from EVTF");
+    check_estimate("evtf_test.rnx", "restart in RINEX");
+
+    res = srnx_load("evtf_old.srnx", &data);
+    ok(!res && data.epoch_used == 3 && data.event_used == 0
+        && data.epoch[0].flag == '0' && data.epoch[1].flag == '1'
+        && data.epoch[2].flag == '0',
+        "v%d: flag-1 record from EVTF loads as an epoch (%s)", version,
+        res ? data.error : "ok");
+    if (!res)
+        free_rinex_data(&data);
+    compare("evtf_test.rnx", "evtf_old.srnx");
+
+    remove("evtf_new.srnx");
+    snprintf(cmd, sizeof cmd, "\"%s\" %s --chunk-digest=0 --file-digest=0"
+        " evtf_old.srnx evtf_new.srnx",
+        RNX2SRNX_PATH, g_convert_args);
+    ok(system(cmd) == 0, "v%d: re-encode the old file", version);
+    remove("evtf_new2.srnx");
+    snprintf(cmd, sizeof cmd, "\"%s\" %s - evtf_new2.srnx <evtf_old.srnx",
+        RNX2SRNX_PATH, g_convert_args);
+    ok(system(cmd) == 0, "v%d: re-encode the old file from stdin", version);
+    snprintf(cmd, sizeof cmd, "\"%s\" %s evtf_new.srnx evtf_new2.srnx",
+        RNX2SRNX_PATH, g_convert_args);
+    remove("evtf_new2.srnx");
+    ok(output_has(cmd, "already SRNX 2.0"), "v%d: the new file is current", version);
+    len = read_bytes("evtf_new.srnx", bytes, sizeof bytes);
+    res = 0;
+    for (ii = 0; ii + 4 <= (int)len; ++ii)
+        res |= !memcmp(bytes + ii, "EVTF", 4) || !memcmp(bytes + ii, "EPOC", 4);
+    ok(len > 7 && bytes[5] == 2 && bytes[6] == 0 && !res,
+        "v%d: the new file is SRNX 2.0, without EVTF or EPOC", version);
+    compare("evtf_test.rnx", "evtf_new.srnx");
+
+    snprintf(cmd, sizeof cmd, "\"%s\" evtf_test.rnx evtf_new.srnx", RNXCMP_PATH);
+    ok(system(cmd) == 0, "v%d: rnxcmp finds no difference", version);
+    snprintf(cmd, sizeof cmd, "\"%s\" evtf_old.srnx evtf_new.srnx", RNXCMP_PATH);
+    ok(system(cmd) == 0, "v%d: rnxcmp finds no difference from the old file", version);
+
+    /* The flag itself matters. */
+    pos = (const unsigned char *)strstr(text, rec[1]);
+    text[(const char *)pos - text + (version == 2 ? 28 : 31)] = '0';
+    write_file("evtf_test.rnx", text);
+    snprintf(cmd, sizeof cmd, "\"%s\" evtf_test.rnx evtf_new.srnx >/dev/null", RNXCMP_PATH);
+    ok(system(cmd) != 0, "v%d: rnxcmp reports a different flag", version);
+
+    remove("evtf_base.rnx"); remove("evtf_base.srnx"); remove("evtf_test.rnx");
+    remove("evtf_old.srnx"); remove("evtf_new.srnx");
+}
+
+/** EPO2 cannot hold epochs that span 106 days or more, so a flag-1 epoch
+ * in a longer file is still stored in EVTF. */
+static void test_long_restart(void)
+{
+    unsigned char bytes[4096];
+    char cmd[2048];
+    size_t len;
+
+    write_file("evtf_test.rnx",
+        "     3.04           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n"
+        "G    2 C1C L1C                                              SYS / # / OBS TYPES\n"
+        "                                                            END OF HEADER\n"
+        "> 2024 01 01 00 00  0.0000000  0  1\nG01  20001000.000 6 100005000.000 6\n"
+        "> 2024 02 01 00 00  0.0000000  1  2\nG01  20001001.000 6 100000005.00016\nG02  20002001.000 6\n"
+        "> 2024 03 01 00 00  0.0000000  0  2\nG01  20001002.000 6 100000010.000 6\nG03  20003002.000 6\n"
+        "> 2024 03 01 00 00 30.0000000  4  1\nevent after an epoch                                        COMMENT\n"
+        "> 2024 03 02 00 00  0.0000000  1  1\nG03  20003003.000 6 100000020.000 6\n"
+        "> 2024 03 02 00 00 30.0000000  4  1\nevent after a restart                                       COMMENT\n"
+        "> 2024 05 01 00 00  0.0000000  0  2\nG01  20001004.000 6 100000030.000 6\nG03  20003004.000 6\n");
+    remove("evtf_new.srnx");
+    snprintf(cmd, sizeof cmd, "\"%s\" %s evtf_test.rnx evtf_new.srnx",
+        RNX2SRNX_PATH, g_convert_args);
+    ok(system(cmd) == 0, "convert 121 days with a restart");
+    len = read_bytes("evtf_new.srnx", bytes, sizeof bytes);
+    ok(len > 7 && bytes[5] == 1, "the long file is SRNX 1.x");
+    compare("evtf_test.rnx", "evtf_new.srnx");
+    snprintf(cmd, sizeof cmd, "\"%s\" evtf_test.rnx evtf_new.srnx", RNXCMP_PATH);
+    ok(system(cmd) == 0, "rnxcmp finds no difference in the long file");
+    snprintf(cmd, sizeof cmd, "\"%s\" %s evtf_new.srnx evtf_new2.srnx",
+        RNX2SRNX_PATH, g_convert_args);
+    ok(output_has(cmd, "already SRNX 1."), "the long file is current");
+    snprintf(cmd, sizeof cmd, "\"%s\" --tuple=8 evtf_test.rnx", RNX2SRNX_SEARCH_PATH);
+    ok(output_has(cmd, "evtf_test.rnx\t8\t"), "search accepts the long file");
+    check_estimate("evtf_test.rnx", "long file");
+
+    /* Input that can only be read once gives the same file. */
+    remove("evtf_new2.srnx");
+    snprintf(cmd, sizeof cmd, "\"%s\" %s - evtf_new2.srnx <evtf_test.rnx"
+        " && cmp evtf_new.srnx evtf_new2.srnx", RNX2SRNX_PATH, g_convert_args);
+    ok(run_status(cmd) == 0, "convert the long file from stdin");
+    remove("evtf_test.rnx"); remove("evtf_new.srnx"); remove("evtf_new2.srnx");
+}
+
+/** Checks the version of evtf_new.srnx, and which chunks it has. */
+static void check_version(int major, int minor, const char *present,
+    const char *absent, const char *what)
+{
+    unsigned char bytes[4096];
+    size_t len = read_bytes("evtf_new.srnx", bytes, sizeof bytes), ii;
+    int has_present = 0, has_absent = 0;
+
+    for (ii = 0; ii + 4 <= len; ++ii)
+    {
+        has_present |= !memcmp(bytes + ii, present, 4);
+        has_absent |= !memcmp(bytes + ii, absent, 4);
+    }
+    ok(len > 7 && bytes[5] == major && bytes[6] == minor && has_present
+        && !has_absent, "%s: SRNX %d.%d with %s", what, major, minor, present);
+}
+
+/** The output is SRNX 1.x unless a restart needs EPO2.  Input that already is
+ * what the output would be is left alone. */
+static void test_default_version(void)
+{
+#define HEADER_TEXT \
+        "     3.04           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n" \
+        "G    2 C1C L1C                                              SYS / # / OBS TYPES\n" \
+        "                                                            END OF HEADER\n"
+    static const char to_new[] = "\"" RNX2SRNX_PATH "\" %s evtf_new.srnx";
+    char cmd[2048];
+
+    /* EPO2 cannot hold this, even without a restart. */
+    write_file("evtf_test.rnx", HEADER_TEXT
+        "> 2024 01 01 00 00  0.0000000  0  1\nG01  20001000.000 6 100005000.000 6\n"
+        "> 2024 05 01 00 00  0.0000000  0  1\nG01  20001004.000 6 100000030.000 6\n");
+    remove("evtf_new.srnx");
+    snprintf(cmd, sizeof cmd, to_new, "evtf_test.rnx");
+    ok(run_status(cmd) == 0, "convert 121 days without a restart");
+    check_version(1, 1, "SOC2", "EPO2", "long file");
+    compare("evtf_test.rnx", "evtf_new.srnx");
+    rename("evtf_new.srnx", "evtf_old.srnx");
+    snprintf(cmd, sizeof cmd, to_new, "evtf_old.srnx");
+    ok(run_status(cmd) == 2, "the long file is current");
+    remove("evtf_old.srnx");
+    snprintf(cmd, sizeof cmd, to_new, "--socd evtf_test.rnx");
+    ok(run_status(cmd) == 0, "convert it with --socd");
+    check_version(1, 0, "SOCD", "EPO2", "long file");
+    rename("evtf_new.srnx", "evtf_old.srnx");
+    snprintf(cmd, sizeof cmd, to_new, "evtf_old.srnx");
+    ok(run_status(cmd) == 0, "the long 1.0 file is not current");
+    check_version(1, 1, "SOC2", "SOCD", "long file from 1.0");
+
+    /* A restart makes this 2.0 with either kind of chunk. */
+    write_file("evtf_test.rnx", HEADER_TEXT
+        "> 2024 01 01 00 00  0.0000000  0  1\nG01  20001000.000 6 100005000.000 6\n"
+        "> 2024 01 01 00 00 30.0000000  1  1\nG01  20001004.000 6 100000030.000 6\n");
+    remove("evtf_new.srnx");
+    snprintf(cmd, sizeof cmd, to_new, "--soc2 evtf_test.rnx");
+    ok(run_status(cmd) == 0, "convert a restart with --soc2");
+    check_version(2, 0, "SOC2", "EPOC", "restart");
+    rename("evtf_new.srnx", "evtf_old.srnx");
+    snprintf(cmd, sizeof cmd, to_new, "--soc2 evtf_old.srnx");
+    ok(run_status(cmd) == 2, "SRNX 2.0 with SOC2 is current");
+    remove("evtf_test.rnx"); remove("evtf_old.srnx"); remove("evtf_new.srnx");
+}
+
+/** An old file whose epochs only span too long for EPO2 because of a
+ * restart in EVTF is current, and stays in SRNX 1.x if it is re-encoded. */
+static void test_late_restart(void)
+{
+    static const char record[] =
+        "> 2024 05 01 00 00  0.0000000  1  1\nG01  20001002.000 6 100000010.000 6\n";
+    unsigned char bytes[4096];
+    char cmd[2048];
+    size_t len;
+    int res, ii, redirect;
+
+    write_file("evtf_base.rnx",
+        "     3.04           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n"
+        "G    2 C1C L1C                                              SYS / # / OBS TYPES\n"
+        "                                                            END OF HEADER\n"
+        "> 2024 01 01 00 00  0.0000000  0  1\nG01  20001000.000 6 100005000.000 6\n"
+        "> 2024 01 02 00 00  0.0000000  0  1\nG01  20001001.000 6 100000005.000 6\n");
+    remove("evtf_base.srnx");
+    snprintf(cmd, sizeof cmd, "\"%s\" %s --chunk-digest=0 --file-digest=0"
+        " evtf_base.rnx evtf_base.srnx", RNX2SRNX_PATH, g_old_args);
+    if (system(cmd))
+        BAIL_OUT("cannot convert base file");
+    len = read_bytes("evtf_base.srnx", bytes, sizeof bytes);
+    write_old_file(bytes, len, record, 2);
+
+    for (ii = 0; ii < 4; ++ii)
+    {
+        redirect = ii & 1;
+        remove("evtf_new.srnx");
+        snprintf(cmd, sizeof cmd, "\"%s\" %s %s %s evtf_new.srnx %s",
+            RNX2SRNX_PATH, g_convert_args, ii & 2 ? "--recompress" : "",
+            redirect ? "-" : "evtf_old.srnx", redirect ? "<evtf_old.srnx" : "");
+        res = run_status(cmd);
+        ok(res == (ii & 2 ? 0 : 2), "late restart%s%s: status %d",
+            ii & 2 ? ", --recompress" : "", redirect ? ", from stdin" : "", res);
+        if (ii & 2)
+        {
+            read_bytes("evtf_new.srnx", bytes, sizeof bytes);
+            ok(bytes[5] == 1, "late restart stays in SRNX 1.x");
+            compare("evtf_old.srnx", "evtf_new.srnx");
+        }
+    }
+    remove("evtf_base.rnx"); remove("evtf_base.srnx");
+    remove("evtf_old.srnx"); remove("evtf_new.srnx");
+}
+
+/** rnx2srnx recognizes a version that it cannot read from the start of a
+ * stream, without waiting for the rest. */
+static void test_future_version(void)
+{
+    static char block[1 << 20] = "SRNX\x10\3";
+    size_t sent = 0;
+    ssize_t count;
+    int fds[2], status = 0, ii;
+    pid_t child, done = 0;
+
+    fflush(stdout);
+    signal(SIGPIPE, SIG_IGN);
+    if (pipe(fds) || (child = fork()) < 0)
+        BAIL_OUT("cannot start rnx2srnx");
+    if (!child)
+    {
+        dup2(fds[0], 0);
+        close(fds[0]);
+        close(fds[1]);
+        if (!freopen("/dev/null", "w", stderr))
+            _exit(126);
+        execl(RNX2SRNX_PATH, RNX2SRNX_PATH, "-", "evtf_new.srnx", (char *)NULL);
+        _exit(127);
+    }
+    close(fds[0]);
+    while (sent < sizeof block
+        && (count = write(fds[1], block + sent, sizeof block - sent)) > 0)
+        sent += (size_t)count;
+    /* The pipe is still open, so it has not seen the end of the file. */
+    for (ii = 0; ii < 500 && !(done = waitpid(child, &status, WNOHANG)); ++ii)
+        usleep(10000);
+    if (!done)
+    {
+        kill(child, SIGKILL);
+        waitpid(child, &status, 0);
+    }
+    close(fds[1]);
+    signal(SIGPIPE, SIG_DFL);
+    ok(done == child && WIFEXITED(status) && WEXITSTATUS(status) == 2,
+        "SRNX 3.0 is recognized before the end of stdin");
+}
+
 int main(int argc, char *argv[])
 {
     char *escaped;
     int version, only;
     if (argc > 1)
-        g_convert_args = argv[1];
+        g_old_args = g_convert_args = argv[1];
     for (version = 2; version <= 4; ++version)
         for (only = 0; only <= 1; ++only)
         {
             write_text(version, only);
-            roundtrip("evtf_test.rnx", only ? 0 : 2, only ? 2 : 6);
+            roundtrip("evtf_test.rnx", only ? 0 : 4, only ? 2 : 4);
         }
     remove("evtf_test.rnx");
     test_crx(at012000_20d, at012000_20d_len, 2);
@@ -452,6 +899,13 @@ int main(int argc, char *argv[])
     test_crx_text(tc_v2_rnx, tc_v2_crx, 3, 3);
     test_crx_text(tc_v3_rnx, tc_v3_crx, 3, 1);
     test_new_code();
+    test_old_restart(2);
+    test_old_restart(3);
+    test_long_restart();
+    test_late_restart();
+    if (!g_convert_args[0])
+        test_default_version();
+    test_future_version();
     done_testing();
     return exit_status();
 }

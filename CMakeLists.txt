@@ -276,8 +276,9 @@ target_link_libraries(test_evtf rinex tap)
 target_compile_definitions(test_evtf PRIVATE
     RNX2SRNX_PATH="$<TARGET_FILE:rnx2srnx>"
     SRNX2RNX_PATH="$<TARGET_FILE:srnx2rnx>"
-    RNX2SRNX_SEARCH_PATH="$<TARGET_FILE:rnx2srnx_search>")
-add_dependencies(test_evtf rnx2srnx srnx2rnx rnx2srnx_search)
+    RNX2SRNX_SEARCH_PATH="$<TARGET_FILE:rnx2srnx_search>"
+    RNXCMP_PATH="$<TARGET_FILE:rnxcmp>")
+add_dependencies(test_evtf rnx2srnx srnx2rnx rnx2srnx_search rnxcmp)
 add_test(NAME evtf COMMAND test_evtf)
 set_property(TEST evtf PROPERTY LABELS function)
 add_test(NAME evtf_socd COMMAND test_evtf --socd)

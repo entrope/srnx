@@ -667,8 +667,10 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    /* Load the SRNX file (populates data.event from EVTF chunks). */
-    if (srnx_load(input_name, &data))
+    /* Load the SRNX file (populates data.event from EVTF chunks).  Any
+     * flag-1 records in EVTF are written as they are, because converting
+     * them to columns can lose indicators. */
+    if (srnx_load_as_stored(input_name, &data))
     {
         fprintf(stderr, "Unable to load %s: %s\n", input_name, data.error);
         free(output_name);

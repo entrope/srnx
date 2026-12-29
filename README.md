@@ -179,42 +179,59 @@ ninja -C +portable
 
 ### rnx2srnx
 
-Converts RINEX or CRINEX observation data to SRNX. Complete epochs with
-flags 1 (power failure) and 6 (cycle-slip records) are stored as RINEX
-text in EVTF chunks, alongside special events with flags 2 through 5.
-Only flag-0 epochs enter EPOC and the compressed observation columns;
-EVTF records do not update or reset the delta predictor.
+Converts RINEX or CRINEX observation data to SRNX. Epochs with flag 1
+(the first after a power failure) are ordinary rows in the compressed
+observation columns, and the epoch chunk lists which ones they are.
+Cycle-slip records (flag 6) are stored as RINEX text in EVTF chunks,
+alongside special events with flags 2 through 5; EVTF records do not
+update or reset the delta predictor.
 
 `srnx2rnx` restores these records in order. The streaming `rinex_parser`
 API returns the satellite, observation and indicator arrays for flags
 1 and 6 as it does for text input. The columnar `rinex_load` and
-`srnx_load` APIs expose these records through `rinex_data.event`;
-clients needing all observations must also process those events.
-`rnx2srnx_search` includes their EVTF storage cost.
+`srnx_load` APIs return flag-1 epochs in `rinex_data.epoch` (see
+`rinex_epoch.flag`) and flag-6 records through `rinex_data.event`.
+`rnx2srnx_search` includes the storage cost of EVTF.
 
-The SRNX major version remains 1. Older readers that assume EVTF only
-contains flags 2 through 5 need updating to interpret the additional
-record types.
+SRNX 1.x files hold flag-1 epochs as RINEX text in EVTF.  The library
+still reads them, and presents those records as ordinary epochs, except
+that the column-by-column `srnx.h` functions leave them in EVTF.  When
+`rnx2srnx` re-encodes such a file, they become ordinary epochs.
 
 By default, observation columns are written as revision 1.1 `SOC2`
-chunks (minor version 1): each signal is predicted from another signal of
+chunks: each signal is predicted from another signal of
 the same satellite (a carrier phase, or for pseudoranges and Doppler
 perhaps an earlier one of the same type) when that is smaller,
 signal-strength indicators may be predicted from a signal-strength
 observation, and values use split Golomb-Rice blocks.  Referenced chunks
 are written before the chunks that use them.  `--socd` writes revision
-1.0 `SOCD` chunks instead, for readers that do not support revision 1.1.
+1.0 `SOCD` chunks instead, for readers that do not support revision 1.1, and
+`--soc2` asks for the default.
+
+Version 2.0 stores epochs in an `EPO2` chunk, and 1.x stores them in `EPOC`.
+Files with picoseconds (from RINEX 4.02) or flag-1 epochs need `EPO2`, so
+they are version 2.0 even with `--soc2` or `--socd`.  The epochs of a file
+with `EPO2` must span less than about 106 days.  A longer file is written as
+version 1.1 (or 1.0 with `--socd` or if it has no observations), with any flag-1 epochs in EVTF.
+Files with `EPO2` used to be marked as version 1.2.  They can still be
+read, and `rnx2srnx` re-encodes them, as whichever of those versions their
+contents need.
 
 `rnx2srnx` never overwrites an existing file; it fails if the output
 file already exists.
 
 SRNX input (plain, compressed or on stdin) is re-encoded to a new file,
 which must be named explicitly for an `input.srnx`, if it is older than
-the version being written.  If the input is already that version or
-newer, including versions this library cannot decode, nothing is written
-and `rnx2srnx` exits with status 2, so bulk conversions can treat it as
-done rather than failed.  `--recompress` re-encodes it anyway, for
-example to apply different compression options.
+the version being written, or has flag-1 epochs in EVTF that can become
+ordinary epochs.
+If the input is otherwise already that version or newer, including versions
+this library cannot decode, nothing is written and `rnx2srnx` exits with
+status 2, so bulk conversions can treat it as done rather than failed.
+A file of a version that this library should be able to decode, but cannot
+(because it is damaged, or from an unsupported draft of version 2.0), is an
+error instead.
+`--recompress` re-encodes a current file anyway, for example to apply
+different compression options.
 
 The library reads both.  A `SOC2` column is decoded completely when it
 is opened (its blocks hold up to 2048 values, and predictions need the

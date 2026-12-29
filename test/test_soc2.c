@@ -6,7 +6,8 @@
  * that rnx2srnx chooses every SOC2 predictor kind and SSI references,
  * then checks that SOC2 and SOCD conversions load back exactly, that the
  * expected SOC2 features were used, that newer minor versions are
- * rejected, and that corrupted SOC2 payloads fail cleanly.
+ * accepted but newer major versions are not, and that corrupted SOC2
+ * payloads fail cleanly.
  */
 
 #include "rinex/rinex.h"
@@ -296,7 +297,7 @@ static void check_modes(void)
     free(buf);
 }
 
-static void check_minor_version(void)
+static void check_versions(void)
 {
     struct rinex_data data;
     unsigned char *buf;
@@ -309,7 +310,13 @@ static void check_minor_version(void)
     buf[6] = 3; /* SRNX payload: major, minor, ... */
     write_file(bad_path, buf, len);
     res = srnx_load(bad_path, &data);
-    ok(res != 0, "minor version 3 is rejected");
+    ok(res == 0, "minor version 3 is accepted (%s)", res ? data.error : "ok");
+    free_rinex_data(&data);
+    buf[5] = 3;
+    buf[6] = 0;
+    write_file(bad_path, buf, len);
+    res = srnx_load(bad_path, &data);
+    ok(res != 0, "major version 3 is rejected");
     free_rinex_data(&data);
     free(buf);
 }
@@ -523,7 +530,7 @@ int main(void)
     }
 
     check_modes();
-    check_minor_version();
+    check_versions();
     check_without_sdir(&text, "SATE");
     fuzz_soc2(3000);
 

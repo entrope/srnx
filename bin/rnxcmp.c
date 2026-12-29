@@ -169,6 +169,12 @@ static void compare_epoch(
             (long long)data2.epoch[i2].clock_offset);
         found_mismatch();
     }
+    if (data1.epoch[i1].flag != data2.epoch[i2].flag)
+    {
+        printf("%s: epoch %s flag %c vs %c\n", file1_name, ts,
+            data1.epoch[i1].flag, data2.epoch[i2].flag);
+        found_mismatch();
+    }
 
     /* Walk all satellite systems and numbers. */
     for (sys = 0; sys < 32; ++sys)
@@ -275,7 +281,7 @@ struct event_key
     int has_time;
     struct rinex_epoch time;
 
-    /** flag is the event's epoch flag ('1' to '6'), or ' ' if unknown. */
+    /** flag is the event's epoch flag ('2' to '6'), or ' ' if unknown. */
     char flag;
 
     /** prev and next are the observation epochs just before and after
@@ -480,7 +486,7 @@ static int collect_events(
     return nn;
 }
 
-/** records[0] and records[1] parse flag-1 and flag-6 records from
+/** records[0] and records[1] parse flag-6 records from
  * data1 and data2 respectively, so that their observations can be
  * compared by code.  Each is created when first needed; records_failed[]
  * notes a header that could not be used, so it is not tried again.
@@ -546,7 +552,7 @@ static int layout_field(const struct rinex_layout *layout, int sys, int idx)
 }
 
 /** Parse event \a ev of \a data (file number \a which, 0 or 1), which
- * should be a flag-1 or flag-6 record, with the observation types of
+ * should be a flag-6 record, with the observation types of
  * \a layout.  Returns the parser holding the record, or NULL if it cannot
  * be parsed.
  */
@@ -572,7 +578,7 @@ static const struct rinex_parser *parse_obs_event(
     for (ii = 0; ii < 32; ++ii)
         p->n_obs[ii] = (unsigned char)layout->n_fields[ii];
     if (rinex_parse_record(p, ev->text, ev->text_len) != RINEX_SUCCESS
-        || (p->epoch.flag != '1' && p->epoch.flag != '6'))
+        || p->epoch.flag != '6')
     {
         return NULL;
     }
@@ -617,7 +623,7 @@ static void event_value(
     *ssi = p->ssi[sv->obs_0 + idx];
 }
 
-/** Compare matched flag-1 or flag-6 records \a e1 and \a e2 (described
+/** Compare matched flag-6 records \a e1 and \a e2 (described
  * by \a desc) by their contents, matching observations by code.
  * Returns 0 if either cannot be parsed, so the caller can compare their
  * text instead; else 1.
@@ -776,8 +782,8 @@ static void match_events(
         else
         {
             const struct rinex_event *e1 = r1[i1].ev, *e2 = r2[i2].ev;
-            int is_obs1 = r1[i1].key.flag == '1' || r1[i1].key.flag == '6';
-            int is_obs2 = r2[i2].key.flag == '1' || r2[i2].key.flag == '6';
+            int is_obs1 = r1[i1].key.flag == '6';
+            int is_obs2 = r2[i2].key.flag == '6';
 
             /* Observation records hold values in each file's own code
              * order, so compare their contents rather than their text.

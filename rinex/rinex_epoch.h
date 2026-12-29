@@ -41,8 +41,8 @@ struct rinex_epoch
     char flag;
 
     /** Nonzero if the epoch has RINEX 4.02's optional five extra
-     * digits of seconds (see #sec_ps).  An SRNX file with an EPO2 chunk
-     * sets this for every epoch, and one with an EPOC chunk for none.
+     * digits of seconds (see #sec_ps).  An SRNX file sets
+     * this for every epoch if any has nonzero extra digits, else none.
      */
     char has_ps;
 

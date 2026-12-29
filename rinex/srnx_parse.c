@@ -625,12 +625,6 @@ static rinex_error_t srnx_v1_read(struct rinex_parser *p_)
         return RINEX_EOF;
 
     p_->epoch = p->epochs[p->epoch_idx];
-    /* srnx_get_epochs() does not record a per-epoch flag (EPOC entries
-     * are always ordinary observation epochs); '0' matches the same
-     * convention used when re-emitting SRNX epochs as RINEX text (see
-     * emit_v2_epoch_header()/emit_v34_epoch_header() in srnx2rnx.c).
-     */
-    p_->epoch.flag = '0';
     p_->epoch.n_sats = 0;
 
     /* Collect satellites present at this epoch. */

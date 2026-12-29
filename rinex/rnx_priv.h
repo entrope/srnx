@@ -197,18 +197,34 @@ static inline int64_t rnx_epoch_time_e7(const struct rinex_epoch *ep)
 #define RNX_TICKS_PER_SEC_E7 10000000LL
 #define RNX_TICKS_PER_SEC_E12 1000000000000LL
 
-/** Timestamp of \a ep in SOC2 rate-predictor ticks: rnx_epoch_time_e7()
- * if \a pico is zero, else picoseconds since the time \a t0_e7 (from
- * rnx_epoch_time_e7()).  Only differences of these matter.  With
- * \a pico, rnx_epoch_ps_span_ok() must have accepted the epochs, so that
- * neither this nor a difference of two such ticks overflows when
- * \a t0_e7 is one of those epochs.
+/** Exact timestamp of \a ep in picoseconds: like rnx_epoch_time_e7(), but
+ * this does not fit in 64 bits. */
+static inline __int128 rnx_epoch_time_ps(const struct rinex_epoch *ep)
+{
+    return (__int128)rnx_epoch_time_e7(ep) * 100000 + ep->sec_ps;
+}
+
+/** Timestamp of \a ep in SOC2 rate-predictor ticks: rnx_epoch_time_e7() if
+ * \a pico is zero, else picoseconds since \a t0_ps.  Only differences of
+ * these matter.  With \a pico, rnx_epoch_ps_span_ok() must have accepted
+ * the epochs, and \a t0_ps must be the exact rnx_epoch_time_ps() of one of
+ * them, so that neither this nor a difference of two such ticks overflows.
  */
 static inline int64_t rnx_epoch_ticks(const struct rinex_epoch *ep,
-    int pico, int64_t t0_e7)
+    int pico, __int128 t0_ps)
 {
-    int64_t t7 = rnx_epoch_time_e7(ep);
-    return pico ? (t7 - t0_e7) * 100000 + ep->sec_ps : t7;
+    return pico ? (int64_t)(rnx_epoch_time_ps(ep) - t0_ps)
+        : rnx_epoch_time_e7(ep);
+}
+
+/** Whether the event record \a text is a flag-1 (receiver restart)
+ * observation record in a file of RINEX major version \a version, as SRNX
+ * files kept in EVTF before revision 2.0. */
+static inline int rnx_event_is_restart(const char *text, size_t len, int version)
+{
+    size_t flag_pos = version == 2 ? 28 : 31;
+    return len > flag_pos && text[flag_pos] == '1'
+        && (version == 2 || text[0] == '>');
 }
 
 /** Checks that the \a n_epochs epochs at \a epochs span less than 2^63
@@ -223,8 +239,7 @@ static inline int rnx_epoch_ps_span_ok(const struct rinex_epoch *epochs,
 
     for (ii = 0; ii < n_epochs; ++ii)
     {
-        tt = (__int128)rnx_epoch_time_e7(&epochs[ii]) * 100000
-            + epochs[ii].sec_ps;
+        tt = rnx_epoch_time_ps(&epochs[ii]);
         if (ii == 0 || tt < t_min)
             t_min = tt;
         if (ii == 0 || tt > t_max)

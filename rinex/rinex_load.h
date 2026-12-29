@@ -100,10 +100,10 @@ struct rinex_satellite_data
     int start[1];
 };
 
-/** rinex_event holds one complete RINEX record with epoch flag 1-6. */
+/** rinex_event holds one complete RINEX record with epoch flag 2-6. */
 struct rinex_event
 {
-    /** epoch_index is the number of flag-0 epochs before this event. */
+    /** epoch_index is the number of flag-0 and flag-1 epochs before this event. */
     int epoch_index;
 
     /** text_len is the number of bytes in \a text. */
@@ -114,8 +114,8 @@ struct rinex_event
 };
 
 /** rinex_data is an in-memory, columnar representation of the data
- * from a RINEX file. Only flag-0 observations populate the columns;
- * complete flag-1 and flag-6 records are preserved as RINEX text in event[].
+ * from a RINEX file. Flag-0 and flag-1 observations populate the columns;
+ * complete flag-6 records are preserved as RINEX text in event[].
  */
 /* Callers allocate this, so changing its layout breaks programs built
  * earlier: increase the project version in CMakeLists.txt. */
@@ -132,7 +132,8 @@ struct rinex_data
      */
     const char *file_header;
 
-    /** epoch represents the times of flag-0 observations in the file. */
+    /** epoch represents the times of flag-0 and flag-1 observations in
+     * the file; rinex_epoch.flag says which each is. */
     struct rinex_epoch *epoch;
 
     /** file_header_len is the number of bytes in \a file_header. */
@@ -182,7 +183,7 @@ struct rinex_data
     /** sys identifies the range of satellites used by constellations. */
     struct rinex_system_data sys[32];
 
-    /** event holds complete flag-1 through flag-6 records encountered during loading. */
+    /** event holds complete flag-2 through flag-6 records encountered during loading. */
     struct rinex_event *event;
 
     /** event_used is the number of entries in \a event. */
@@ -241,6 +242,25 @@ void rinex_layout_free(struct rinex_layout *layout);
  */
 const char *rinex_load(struct rinex_stream *stream, struct rinex_data *out);
 
+/** Makes rinex_load_flags() also store each epoch with flag 1 as RINEX text
+ * in rinex_data.event[], as SRNX 1.x does.  The caller must then use
+ * rinex_settle_restarts() to keep only one of the two. */
+#define RINEX_LOAD_RESTART_TEXT 1
+
+/** Like rinex_load(), but \a flags may be RINEX_LOAD_RESTART_TEXT. */
+const char *rinex_load_flags(struct rinex_stream *stream,
+    struct rinex_data *out, int flags);
+
+/** Chooses how \a data, loaded with RINEX_LOAD_RESTART_TEXT, represents
+ * epochs with flag 1.
+ *
+ * \param[in,out] data Data to change.
+ * \param[in] as_events If zero, removes the text of these epochs.  If not,
+ *   removes them from the columns, leaving only their text.
+ * \returns Zero on success, or ENOMEM (leaving \a data unchanged).
+ */
+int rinex_settle_restarts(struct rinex_data *data, int as_events);
+
 /** free_rinex_data deallocates the contents of \a data. */
 void free_rinex_data(struct rinex_data *data);
 
@@ -252,6 +272,10 @@ void free_rinex_data(struct rinex_data *data);
  * \returns NULL on success, else an explanation of the failure.
  */
 const char *rinex_load_file(const char *filename, struct rinex_data *out);
+
+/** Like rinex_load_file(), but \a flags may be RINEX_LOAD_RESTART_TEXT. */
+const char *rinex_load_file_flags(const char *filename, struct rinex_data *out,
+    int flags);
 
 /** Formats a human-readable epoch timestamp into \a buf.
  *

@@ -9,7 +9,7 @@
 #include <string.h>
 
 /* Some records are kept as RINEX text apart from their file: special
- * events, and flag-1 and flag-6 observation records in rinex_load()'s
+ * events, and flag-6 observation records in rinex_load()'s
  * rinex_data and in SRNX EVTF chunks.  A record parser is an ordinary
  * RINEX text parser, opened once from the file's header, that reads
  * from a stream holding just the record being parsed.

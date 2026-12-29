@@ -240,8 +240,8 @@ struct rinex_parser
 const char *rinex_open(struct rinex_parser **p_parser, struct rinex_stream *stream);
 
 /** rinex_open_records creates a parser for individual RINEX observation
- * records that are kept apart from their file, such as the flag-1 and
- * flag-6 records in rinex_data.event[] or in SRNX files.
+ * records that are kept apart from their file, such as the flag-6
+ * records in rinex_data.event[] or in SRNX files.
  *
  * The observation types and other settings come from \a header, a
  * RINEX observation header ending with "END OF HEADER" (CRINEX header

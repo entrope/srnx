@@ -604,7 +604,7 @@ int srnx_open_buffer(
 
     /* Read file major version number. */
     ul = uleb128(&rptr);
-    if (ul != 1)
+    if (ul < 1 || ul > SRNX_MAX_MAJOR)
     {
         srnx_errorf(srnx, "unsupported major version %"PRIu64, ul);
         res = SRNX_BAD_MAJOR;
@@ -612,18 +612,14 @@ int srnx_open_buffer(
     }
     srnx->major = ul;
 
-    /* Read file minor version number. */
+    /* Read file minor version number.  A newer one than we know is fine:
+     * chunks that we do not recognize matter only if we need them.
+     */
     ul = uleb128(&rptr);
     if (ul > INT_MAX)
     {
         srnx_errorf(srnx, "too-large minor version %"PRIu64, ul);
         res = SRNX_CORRUPT;
-        goto out;
-    }
-    if (ul > 2)
-    {
-        srnx_errorf(srnx, "unsupported minor version %"PRIu64, ul);
-        res = SRNX_BAD_MAJOR;
         goto out;
     }
     srnx->minor = ul;
@@ -1049,9 +1045,21 @@ static int srnx_find_epochs(
     return res;
 }
 
-/* Doc comment in srnx.h. */
-int srnx_get_epochs(
+/** Decodes the payload of an EPOC or EPO2 chunk.
+ *
+ * \param[in,out] srnx SRNX file, which receives any error message.
+ * \param[in] epoc Start of the payload.
+ * \param[in] end End of the payload.
+ * \param[in] epo2 Nonzero for EPO2, zero for EPOC.
+ * \param[in,out] p_epoch As for srnx_get_epochs().
+ * \param[out] p_epochs_len As for srnx_get_epochs().
+ * \returns Zero on success, else a positive errno or negative srnx_errno.
+ */
+static int srnx_decode_epochs(
     struct srnx_reader *srnx,
+    const char *epoc,
+    const char *end,
+    int epo2,
     struct rinex_epoch **p_epoch,
     size_t *p_epochs_len
 )
@@ -1059,25 +1067,16 @@ int srnx_get_epochs(
     uint64_t len, idx, n_epoch, date, time, max_time;
     int64_t i64, sec, minute, ticks, carry;
     struct rinex_epoch *new_epochs, *epoch;
-    const char *epoc, *end;
-    int res;
+    int has_ps = 0;
     short hh_mm;
 
     *p_epochs_len = 0;
-
-    /* Search for the EPOC or EPO2 chunk. */
-    res = srnx_find_epochs(srnx, &epoc, &len);
-    if (res)
-    {
-        return res;
-    }
-    end = epoc + len;
 
     /* EPOC counts time in ticks of 1e-7 seconds, EPO2 in picoseconds.
      * A time of day is (hours * 100 + minutes) * 100 seconds' worth of
      * ticks, plus seconds in ticks; it must not be after 24:60:61.
      */
-    ticks = srnx->epo2 ? RNX_TICKS_PER_SEC_E12 : RNX_TICKS_PER_SEC_E7;
+    ticks = epo2 ? RNX_TICKS_PER_SEC_E12 : RNX_TICKS_PER_SEC_E7;
     minute = 60 * ticks;
     max_time = 2460 * (uint64_t)(100 * ticks) + 61 * (uint64_t)ticks;
 
@@ -1161,7 +1160,7 @@ int srnx_get_epochs(
             epoch->hh_mm = hh_mm;
             epoch->sec_e7 = sec / (ticks / RNX_TICKS_PER_SEC_E7);
             epoch->sec_ps = sec % (ticks / RNX_TICKS_PER_SEC_E7);
-            epoch->has_ps = srnx->epo2;
+            has_ps |= epoch->sec_ps != 0;
             epoch->flag = '0';
             epoch->n_sats = 0;
 
@@ -1195,10 +1194,16 @@ int srnx_get_epochs(
         goto corrupt;
 
     /* Rate predictors need differences of EPO2 times to fit in 64 bits. */
-    if (srnx->epo2 && !rnx_epoch_ps_span_ok(*p_epoch, n_epoch))
+    if (epo2 && !rnx_epoch_ps_span_ok(*p_epoch, n_epoch))
     {
         srnx_errorf(srnx, "EPO2 epochs span 2^63 picoseconds or more");
         return SRNX_CORRUPT;
+    }
+
+    /* RINEX either has picoseconds in every epoch or does not. */
+    for (idx = 0; idx < n_epoch; ++idx)
+    {
+        (*p_epoch)[idx].has_ps = has_ps;
     }
 
     /* Walk over the receiver clock offset spans. */
@@ -1228,14 +1233,47 @@ int srnx_get_epochs(
         (*p_epoch)[idx].clock_offset = 0;
     }
 
+    /* Whatever follows a full set of clock offsets in EPO2 lists the
+     * flag-1 epochs: the first one's index, then the number of epochs
+     * between each and the next. */
+    for (idx = 0; epo2 && epoc < end; ++idx)
+    {
+        if (epoc_uleb128(&epoc, end, &len) || len >= n_epoch - idx)
+        {
+            srnx_errorf(srnx, "invalid EPO2 list of flag-1 epochs");
+            return SRNX_CORRUPT;
+        }
+        idx += len;
+        (*p_epoch)[idx].flag = '1';
+    }
+
     if (epoc != end)
         goto corrupt;
     *p_epochs_len = n_epoch;
     return 0;
 
 corrupt:
-    srnx_errorf(srnx, "invalid or incomplete %s payload", srnx->epo2 ? "EPO2" : "EPOC");
+    srnx_errorf(srnx, "invalid or incomplete %s payload", epo2 ? "EPO2" : "EPOC");
     return SRNX_CORRUPT;
+}
+
+/* Doc comment in srnx.h. */
+int srnx_get_epochs(
+    struct srnx_reader *srnx,
+    struct rinex_epoch **p_epoch,
+    size_t *p_epochs_len
+)
+{
+    const char *payload;
+    uint64_t len;
+    int res;
+
+    *p_epochs_len = 0;
+    res = srnx_find_epochs(srnx, &payload, &len);
+    if (!res)
+        res = srnx_decode_epochs(srnx, payload, payload + len, srnx->epo2,
+            p_epoch, p_epochs_len);
+    return res;
 }
 
 /* Doc comment in srnx.h. */
@@ -1960,7 +1998,7 @@ static int srnx_satellite_times(
     {
         struct rinex_epoch *epochs = NULL;
         size_t n_epochs = 0, jj;
-        int64_t t0_e7;
+        __int128 t0_ps;
 
         res = srnx_get_epochs(srnx, &epochs, &n_epochs);
         if (res)
@@ -1975,9 +2013,9 @@ static int srnx_satellite_times(
             srnx_errorf(srnx, "allocation failed for epoch times");
             return ENOMEM;
         }
-        t0_e7 = n_epochs ? rnx_epoch_time_e7(&epochs[0]) : 0;
+        t0_ps = n_epochs ? rnx_epoch_time_ps(&epochs[0]) : 0;
         for (jj = 0; jj < n_epochs; ++jj)
-            srnx->epoch_ticks[jj] = rnx_epoch_ticks(&epochs[jj], srnx->epo2, t0_e7);
+            srnx->epoch_ticks[jj] = rnx_epoch_ticks(&epochs[jj], srnx->epo2, t0_ps);
         srnx->epoch_ticks_len = n_epochs;
         free(epochs);
     }
@@ -3414,8 +3452,34 @@ void srnx_fill_n_obs(struct srnx_reader *srnx, unsigned char n_obs[32])
     }
 }
 
-/* Doc comment in srnx.h. */
-int srnx_load(const char *filename, struct rinex_data *out)
+/** Loads \a filename one epoch at a time.  This is slower than loading
+ * its columns, but puts any flag-1 records in EVTF among the other
+ * epochs. */
+static int srnx_load_by_epoch(const char *filename, struct rinex_data *out)
+{
+    struct rinex_stream *stream;
+    const char *err;
+    char msg[sizeof out->error];
+
+    stream = rinex_mmap_stream(filename);
+    if (!stream)
+    {
+        snprintf(out->error, sizeof out->error, "unable to open file");
+        return errno ? errno : EIO;
+    }
+    err = rinex_load(stream, out);
+    if (err)
+    {
+        snprintf(msg, sizeof msg, "%s", err);
+        memcpy(out->error, msg, sizeof msg);
+    }
+    stream->destroy(stream);
+    return err ? SRNX_CORRUPT : 0;
+}
+
+/** Implements srnx_load(), or srnx_load_as_stored() if \a as_stored. */
+static int load_columns(const char *filename, struct rinex_data *out,
+    int as_stored)
 {
     struct srnx_reader *srnx = NULL;
     struct srnx_satellite_name *sat_names = NULL;
@@ -3494,6 +3558,15 @@ int srnx_load(const char *filename, struct rinex_data *out)
     {
         struct rinex_event *ev;
         char *text;
+
+        /* Before SRNX 2.0, flag-1 epochs were kept apart in EVTF. */
+        if (!as_stored
+            && rnx_event_is_restart(event_text, event_len, out->rinex_version))
+        {
+            srnx_close(srnx);
+            free_rinex_data(out);
+            return srnx_load_by_epoch(filename, out);
+        }
 
         if (out->event_used >= out->event_alloc)
         {
@@ -3698,4 +3771,16 @@ out:
         srnx_close(srnx);
     }
     return res;
+}
+
+/* Doc comment in srnx.h. */
+int srnx_load(const char *filename, struct rinex_data *out)
+{
+    return load_columns(filename, out, 0);
+}
+
+/* Doc comment in srnx.h. */
+int srnx_load_as_stored(const char *filename, struct rinex_data *out)
+{
+    return load_columns(filename, out, 1);
 }
