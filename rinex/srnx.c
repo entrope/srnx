@@ -109,6 +109,10 @@ struct srnx_reader
     /** Offset of the first EVTF chunk, if any; negative if unknown. */
     int64_t evtf_offset;
 
+    /** Number of epochs that the epoch chunk says it has; negative until
+     * srnx_count_epochs() reads it. */
+    int64_t n_epochs;
+
     /** Index of satellite systems into #sys_info.
      * This is indexed by the LSBs of the satellite system letter.
      */
@@ -228,7 +232,9 @@ static const char *srnx_errorf(struct srnx_reader *srnx, const char *fmt, ...)
 }
 
 /** Decodes a ULEB128 from \a *d, returning it and advancing \a *d.
- * Bits beyond the 64th of an overlong (corrupt) encoding are ignored. */
+ * This does not check bounds, but reads at most ten bytes, so a caller can
+ * check \a *d after reading a few of these: RINEX_EXTRA bytes after the
+ * file are readable.  Bits beyond the 64th of a corrupt value are ignored. */
 static uint64_t uleb128(const char **d)
 {
     uint64_t accum = 0;
@@ -240,7 +246,7 @@ static uint64_t uleb128(const char **d)
         if (shift < 64)
             accum |= (uint64_t)(ch & 127) << shift;
         shift += 7;
-    } while (ch & 128);
+    } while ((ch & 128) && shift < 70);
 
     return accum;
 }
@@ -252,8 +258,8 @@ static int64_t sleb128(const char **d)
     return (int64_t)(ul >> 1) ^ -(int64_t)(ul & 1);
 }
 
-/** Decodes an EPOC integer without reading beyond the chunk or shifting
- * by more than 63 bits.  SRNX signed integers use ZigZag encoding. */
+/** Decodes a ULEB128 at \a *p that must end by \a end, advancing \a *p.
+ * Returns SRNX_CORRUPT if it does not, or does not fit in 64 bits. */
 static int epoc_uleb128(const char **p, const char *end, uint64_t *value)
 {
     uint64_t result = 0;
@@ -273,6 +279,7 @@ static int epoc_uleb128(const char **p, const char *end, uint64_t *value)
     return SRNX_CORRUPT;
 }
 
+/** Like epoc_uleb128(), but for a SLEB128, which uses ZigZag encoding. */
 static int epoc_sleb128(const char **p, const char *end, int64_t *value)
 {
     uint64_t u;
@@ -574,7 +581,7 @@ int srnx_open_buffer(
     int flags
 )
 {
-    const char *chunk, *rptr, *payload_start;
+    const char *chunk, *rptr, *payload_end;
     size_t file_size;
     uint64_t ul, payload_len;
     int res, chunk_digest_length, file_digest_length;
@@ -583,6 +590,7 @@ int srnx_open_buffer(
 
     /* Check that first chunk is SRNX. */
     chunk = data;
+    payload_len = 0;
     if (memcmp(chunk, "SRNX", 4))
     {
         srnx_errorf(srnx, "first chunk should be SRNX, got '\\x%02x%02x%02x%02x' (%.4s)",
@@ -593,17 +601,19 @@ int srnx_open_buffer(
     rptr = chunk + 4;
 
     /* Read SRNX chunk length. */
-    payload_len = uleb128(&rptr);
-    if (rptr - data + payload_len >= file_size)
+    if (epoc_uleb128(&rptr, data + file_size, &payload_len)
+        || payload_len > INT_MAX
+        || payload_len >= (uint64_t)(data + file_size - rptr))
     {
         srnx_errorf(srnx, "first chunk had unreasonable length %"PRIu64, payload_len);
         res = SRNX_CORRUPT;
         goto out;
     }
-    payload_start = rptr;
+    payload_end = rptr + payload_len;
 
     /* Read file major version number. */
-    ul = uleb128(&rptr);
+    if (epoc_uleb128(&rptr, payload_end, &ul))
+        goto bad_field;
     if (ul < 1 || ul > SRNX_MAX_MAJOR)
     {
         srnx_errorf(srnx, "unsupported major version %"PRIu64, ul);
@@ -615,7 +625,8 @@ int srnx_open_buffer(
     /* Read file minor version number.  A newer one than we know is fine:
      * chunks that we do not recognize matter only if we need them.
      */
-    ul = uleb128(&rptr);
+    if (epoc_uleb128(&rptr, payload_end, &ul))
+        goto bad_field;
     if (ul > INT_MAX)
     {
         srnx_errorf(srnx, "too-large minor version %"PRIu64, ul);
@@ -625,7 +636,8 @@ int srnx_open_buffer(
     srnx->minor = ul;
 
     /* Read per-chunk digest identifer. */
-    ul = uleb128(&rptr);
+    if (epoc_uleb128(&rptr, payload_end, &ul))
+        goto bad_field;
     if (ul > INT_MAX)
     {
         srnx_errorf(srnx, "too-large per-chunk digest %"PRIu64, ul);
@@ -636,7 +648,8 @@ int srnx_open_buffer(
     chunk_digest_length = rnx_digest_length(srnx->chunk_digest);
 
     /* Read file digest identifer. */
-    ul = uleb128(&rptr);
+    if (epoc_uleb128(&rptr, payload_end, &ul))
+        goto bad_field;
     if (ul > INT_MAX)
     {
         srnx_errorf(srnx, "too-large file digest %"PRIu64, ul);
@@ -665,21 +678,26 @@ int srnx_open_buffer(
     }
 
     /* Read the SDIR chunk offset (or 0 if absent). */
-    if ((uint64_t)(rptr - payload_start) < payload_len)
+    if (rptr < payload_end)
     {
-        srnx->sdir_offset = (int64_t)uleb128(&rptr);
-    }
-
-    /* Check that we didn't walk past the end of the chunk payload. */
-    if ((uint64_t)(rptr - payload_start) > payload_len)
-    {
-        srnx_errorf(srnx, "SDIR offset was too large");
-        res = SRNX_CORRUPT;
-        goto out;
+        if (epoc_uleb128(&rptr, payload_end, &ul)
+            || ul > INT64_MAX) /* do not mistake it for "unknown" */
+        {
+            srnx_errorf(srnx, "SDIR offset was too large");
+            res = SRNX_CORRUPT;
+            goto out;
+        }
+        srnx->sdir_offset = (int64_t)ul;
     }
 
     /* Check that the next chunk is RHDR. */
-    chunk = payload_start + payload_len + chunk_digest_length;
+    chunk = payload_end + chunk_digest_length;
+    if (!memcmp(chunk, "RHDZ", 4))
+    {
+        srnx_errorf(srnx, "unsupported draft of SRNX 2.0, with an RHDZ chunk");
+        res = SRNX_CORRUPT;
+        goto out;
+    }
     if (memcmp(chunk, "RHDR", 4))
     {
         srnx_errorf(srnx, "second chunk should be RHDR, got '\\x%02x%02x%02x%02x' (%.4s)",
@@ -691,8 +709,10 @@ int srnx_open_buffer(
     rptr = chunk + 4;
 
     /* Read RHDR chunk length. */
-    payload_len = uleb128(&rptr);
-    if (rptr - data + payload_len + chunk_digest_length > file_size)
+    if (rptr >= data + file_size
+        || epoc_uleb128(&rptr, data + file_size, &payload_len)
+        || payload_len > INT_MAX
+        || payload_len > (uint64_t)(data + file_size - rptr))
     {
         srnx_errorf(srnx, "RHDR length too large");
         res = SRNX_CORRUPT;
@@ -726,6 +746,10 @@ int srnx_open_buffer(
 
 out:
     return res;
+
+bad_field:
+    srnx_errorf(srnx, "bad version or digest number in SRNX chunk");
+    return SRNX_CORRUPT;
 }
 
 /* Doc comment in rnx_priv.h. */
@@ -774,6 +798,7 @@ struct srnx_reader *srnx_reset(struct srnx_reader **p_srnx)
     srnx->sdir_offset = -1;
     srnx->epoc_offset = -1;
     srnx->evtf_offset = -1;
+    srnx->n_epochs = -1;
     return srnx;
 }
 
@@ -883,6 +908,45 @@ int srnx_get_header(
     return 0;
 }
 
+/** Reads the length of the chunk at \a offset, which can be any number.
+ *
+ * The format allows a payload of any length, but this library rejects one
+ * of more than INT_MAX bytes, so that an int can hold any length within it.
+ *
+ * \param[in] srnx SRNX file to read.
+ * \param[in] offset File offset of the chunk's FOURCC.
+ * \param[out] p_payload Receives pointer to the chunk's payload.
+ * \param[out] p_len Receives length of the chunk's payload.
+ * \returns Zero if all of the chunk is in the file, else SRNX_CORRUPT.
+ */
+static int srnx_chunk_length(
+    struct srnx_reader *srnx,
+    uint64_t offset,
+    const char **p_payload,
+    uint64_t *p_len
+)
+{
+    const char *ptr, *end = srnx->data + srnx->data_size;
+
+    if (offset < srnx->data_size && srnx->data_size - offset >= 5)
+    {
+        ptr = srnx->data + offset + 4;
+        if (!epoc_uleb128(&ptr, end, p_len) && *p_len <= (uint64_t)(end - ptr))
+        {
+            if (*p_len > INT_MAX)
+            {
+                srnx_errorf(srnx, "unsupported payload of more than 2 GiB in"
+                    " chunk at %"PRIu64, offset);
+                return SRNX_CORRUPT;
+            }
+            *p_payload = ptr;
+            return 0;
+        }
+    }
+    srnx_errorf(srnx, "overlong payload in chunk at %"PRIu64, offset);
+    return SRNX_CORRUPT;
+}
+
 /** Return the next \a fourcc chunk after \a offset in \a srnx.
  *
  * \param[in] srnx SRNX file to read.
@@ -912,13 +976,8 @@ static int srnx_find_chunk(
     while (whence + 4 < srnx->data_size)
     {
         chunk = srnx->data + whence;
-        rptr = chunk + 4;
-        payload_len = uleb128(&rptr);
-        if (rptr - srnx->data + payload_len > srnx->data_size)
-        {
-            srnx_errorf(srnx, "overlong payload in chunk at %"PRIu64, whence);
+        if (srnx_chunk_length(srnx, whence, &rptr, &payload_len))
             return SRNX_CORRUPT;
-        }
         if (!memcmp(chunk, fourcc, 4))
         {
             int err = verify_chunk_digest(srnx, chunk);
@@ -988,13 +1047,8 @@ static int srnx_find_chunk_cached(
                 chunk[0], chunk[1], chunk[2], chunk[3]);
             return SRNX_BAD_STATE;
         }
-        chunk += 4;
-        *p_len = uleb128(&chunk);
-        if (chunk - srnx->data + *p_len > srnx->data_size)
-        {
-            srnx_errorf(srnx, "overlong payload in chunk at %"PRIi64, *p_start);
+        if (srnx_chunk_length(srnx, (uint64_t)*p_start, &chunk, p_len))
             return SRNX_CORRUPT;
-        }
 
         err = verify_chunk_digest(srnx, srnx->data + *p_start);
         if (err)
@@ -1012,6 +1066,63 @@ static int srnx_find_chunk_cached(
     /* Search for it starting at \a srnx->next_offset. */
     return srnx_find_chunk(srnx, fourcc, srnx->next_offset, p_payload,
         p_len, p_start, p_next);
+}
+
+/** Finds a chunk whose offset came from the file.
+ *
+ * \param[in] srnx SRNX file to read.
+ * \param[in] fourcc Four-character code that the chunk must have.
+ * \param[in] offset File offset of the chunk.
+ * \param[out] p_payload Receives pointer to the chunk's payload.
+ * \param[out] p_len Receives length of the chunk's payload.
+ * \returns Zero on success, SRNX_NO_CHUNK if there is no \a fourcc chunk
+ *   at \a offset, or another non-zero error number on error.
+ */
+static int srnx_chunk_at(
+    struct srnx_reader *srnx,
+    const char fourcc[4],
+    uint64_t offset,
+    const char **p_payload,
+    uint64_t *p_len
+)
+{
+    const char *chunk;
+
+    if (offset >= srnx->data_size || srnx->data_size - offset < 5)
+        return SRNX_NO_CHUNK;
+    chunk = srnx->data + offset;
+    if (memcmp(chunk, fourcc, 4))
+        return SRNX_NO_CHUNK;
+    if (srnx_chunk_length(srnx, offset, p_payload, p_len))
+        return SRNX_CORRUPT;
+    return verify_chunk_digest(srnx, chunk);
+}
+
+/** Looks for any chunk of the types in \a fourccs, which lists them one
+ * right after another.  This does not check digests.
+ *
+ * \returns Nonzero if there is one.  A corrupt file might appear to have
+ *   none.
+ */
+static int srnx_has_any_chunk(const struct srnx_reader *srnx,
+    const char *fourccs)
+{
+    const char *end = srnx->data + srnx->data_size;
+    const uint64_t digest_len = (uint64_t)rnx_digest_length(srnx->chunk_digest);
+    uint64_t pos = (uint64_t)srnx->next_offset, len;
+
+    while (pos < srnx->data_size && srnx->data_size - pos > 4)
+    {
+        const char *chunk = srnx->data + pos, *ptr = chunk + 4, *name;
+
+        for (name = fourccs; *name; name += 4)
+            if (!memcmp(chunk, name, 4))
+                return 1;
+        if (epoc_uleb128(&ptr, end, &len) || len > (uint64_t)(end - ptr))
+            break;
+        pos = (uint64_t)(ptr - srnx->data) + len + digest_len;
+    }
+    return 0;
 }
 
 /** Finds the EPOC or EPO2 chunk of \a srnx, setting \a srnx->epo2 to
@@ -1082,7 +1193,7 @@ static int srnx_decode_epochs(
 
     /* How many epochs are in this file? */
     if (epoc_uleb128(&epoc, end, &n_epoch)
-        || n_epoch > SIZE_MAX / sizeof(**p_epoch))
+        || n_epoch > INT_MAX || n_epoch > SIZE_MAX / sizeof(**p_epoch))
     {
         srnx_errorf(srnx, "over-long epoch count");
         return SRNX_CORRUPT;
@@ -1133,7 +1244,7 @@ static int srnx_decode_epochs(
         }
 
         ++len;
-        if (epoc_uleb128(&epoc, end, &date) || epoc >= end || date > INT_MAX)
+        if (epoc_uleb128(&epoc, end, &date) || epoc >= end || date > 99991231)
         {
             srnx_errorf(srnx, "oversize EPOC start date");
             return SRNX_CORRUPT;
@@ -1270,10 +1381,55 @@ int srnx_get_epochs(
 
     *p_epochs_len = 0;
     res = srnx_find_epochs(srnx, &payload, &len);
+    if (res == SRNX_NO_CHUNK)
+    {
+        /* This means no epochs, if nothing depends on them. */
+        if (srnx_has_any_chunk(srnx, "EPO2EPOCEVTFSATESOC2SOCD"))
+        {
+            srnx_errorf(srnx, "missing epoch chunk");
+            return SRNX_CORRUPT;
+        }
+        free(*p_epoch);
+        *p_epoch = NULL;
+        return 0;
+    }
     if (!res)
         res = srnx_decode_epochs(srnx, payload, payload + len, srnx->epo2,
             p_epoch, p_epochs_len);
+    if (!res)
+        srnx->n_epochs = (int64_t)*p_epochs_len;
     return res;
+}
+
+/** Reads how many epochs \a srnx has, without decoding them, into
+ * \a srnx->n_epochs.  This is for chunks that refer to epochs by number, so
+ * it is an error if there is no epoch chunk.
+ *
+ * \returns Zero on success, non-zero (but not SRNX_NO_CHUNK) on error.
+ */
+static int srnx_count_epochs(struct srnx_reader *srnx)
+{
+    const char *payload;
+    uint64_t len, count;
+    int res;
+
+    if (srnx->n_epochs >= 0)
+        return 0;
+    res = srnx_find_epochs(srnx, &payload, &len);
+    if (res == SRNX_NO_CHUNK)
+    {
+        srnx_errorf(srnx, "missing epoch chunk");
+        return SRNX_CORRUPT;
+    }
+    if (res)
+        return res;
+    if (epoc_uleb128(&payload, payload + len, &count) || count > INT_MAX)
+    {
+        srnx_errorf(srnx, "over-long epoch count");
+        return SRNX_CORRUPT;
+    }
+    srnx->n_epochs = (int64_t)count;
+    return 0;
 }
 
 /* Doc comment in srnx.h. */
@@ -1314,16 +1470,39 @@ int srnx_next_special_event(
 
     /* Decode the epoch index at the start of the chunk. */
     *p_event = payload;
-    *epoch_index = uleb128(p_event);
-    if ((uint64_t)(*p_event - payload) >= payload_len)
+    if (epoc_uleb128(p_event, payload + payload_len, epoch_index)
+        || *p_event >= payload + payload_len)
     {
         srnx_errorf(srnx, "oversize EVTF epoch index");
+        return SRNX_CORRUPT;
+    }
+
+    /* It may be the number of epochs, for an event after all of them. */
+    res = srnx_count_epochs(srnx);
+    if (res)
+        return res;
+    if (*epoch_index > (uint64_t)srnx->n_epochs)
+    {
+        srnx_errorf(srnx, "EVTF epoch index %"PRIu64" is past the last of %"
+            PRIi64" epochs", *epoch_index, srnx->n_epochs);
         return SRNX_CORRUPT;
     }
 
     /* Report the event text (remaining payload after epoch_index). */
     *event_len = payload_len - (*p_event - payload);
     return 0;
+}
+
+/** Returns nonzero if \a offset, which is from the SDIR chunk and is zero if
+ * there is no such chunk, does not lead to a chunk of either type in
+ * \a fourccs. */
+static int srnx_bad_offset(const struct srnx_reader *srnx, int64_t offset,
+    const char fourccs[8])
+{
+    return offset && (offset < 0 || (uint64_t)offset >= srnx->data_size
+        || srnx->data_size - (uint64_t)offset < 5
+        || (memcmp(srnx->data + offset, fourccs, 4)
+            && memcmp(srnx->data + offset, fourccs + 4, 4)));
 }
 
 /* Doc comment in srnx.h. */
@@ -1333,9 +1512,9 @@ int srnx_get_satellites(
     uint64_t *p_names_len
 )
 {
-    uint64_t names_alloc, payload_len, whence;
+    uint64_t names_alloc, payload_len, whence, epoc_offset, evtf_offset;
     struct srnx_satellite_name *next;
-    const char *payload, *rptr;
+    const char *payload, *rptr, *end, *entry;
     int res, chunk_digest_length;
 
     if (*p_name)
@@ -1355,22 +1534,52 @@ int srnx_get_satellites(
     }
 
     /* Can we look in the satellite directory? */
-    res = srnx_find_chunk_cached(srnx, "SDIR", &srnx->sdir_offset,
-        &payload, &payload_len, NULL);
+    if (srnx->sdir_offset > 0)
+    {
+        /* If it is not where it should be, that is an error: scanning would
+         * hide the damage. */
+        res = srnx_chunk_at(srnx, "SDIR", (uint64_t)srnx->sdir_offset,
+            &payload, &payload_len);
+        if (res == SRNX_NO_CHUNK)
+        {
+            srnx_errorf(srnx, "no SDIR chunk at %"PRIi64, srnx->sdir_offset);
+            res = SRNX_CORRUPT;
+        }
+    }
+    else
+    {
+        res = srnx_find_chunk_cached(srnx, "SDIR", &srnx->sdir_offset,
+            &payload, &payload_len, NULL);
+    }
+    if (res && res != SRNX_NO_CHUNK)
+        return res;
     if (res == 0)
     {
         rptr = payload;
 
         /* Read the EPOC and EVTF offsets at the start of SDIR. */
-        srnx->epoc_offset = uleb128(&rptr);
-        srnx->evtf_offset = uleb128(&rptr);
-        if (rptr > payload + payload_len)
+        end = payload + payload_len;
+        if (epoc_uleb128(&rptr, end, &epoc_offset)
+            || epoc_uleb128(&rptr, end, &evtf_offset))
         {
-            srnx_errorf(srnx, "oversize EPOC or EVTF offset in SDIR at %d", payload - srnx->data);
+            srnx_errorf(srnx, "bad epoch or EVTF offset in SDIR");
+            return SRNX_CORRUPT;
+        }
+        srnx->epoc_offset = (int64_t)epoc_offset;
+        srnx->evtf_offset = (int64_t)evtf_offset;
+        /* Do not mistake an offset that leads nowhere for a missing chunk. */
+        if (srnx_bad_offset(srnx, srnx->epoc_offset, "EPO2EPOC"))
+        {
+            srnx_errorf(srnx, "SDIR has a bad offset for the epoch chunk");
+            return SRNX_CORRUPT;
+        }
+        if (srnx_bad_offset(srnx, srnx->evtf_offset, "EVTFEVTF"))
+        {
+            srnx_errorf(srnx, "SDIR has a bad offset for the first EVTF chunk");
             return SRNX_CORRUPT;
         }
 
-        while (rptr + 4 < payload + payload_len)
+        while (rptr < end)
         {
             /* Do we need to grow the names list? */
             if (*p_names_len >= names_alloc)
@@ -1385,25 +1594,33 @@ int srnx_get_satellites(
                 *p_name = next;
             }
 
-            next = (*p_name) + (*p_names_len)++;
-            memcpy(next->name, rptr, 3);
-            next->name[3] = '\0';
+            /* srnx_find_sate() checks where the offset leads. */
+            entry = rptr;
             rptr += 3;
-            uleb128(&rptr); /* skip (actually signed) file offset */
-            if (rptr > payload + payload_len)
+            if (epoc_uleb128(&rptr, end, &whence))
             {
-                srnx_errorf(srnx, "oversize SOCD offset in SDIR at %d", payload - srnx->data);
+                srnx_errorf(srnx, "bad satellite entry in SDIR");
                 return SRNX_CORRUPT;
             }
+            next = (*p_name) + (*p_names_len)++;
+            memcpy(next->name, entry, 3);
+            next->name[3] = '\0';
         }
 
         return 0;
     }
 
-    /* No satellite directory; must scan SATE chunks. */
+    /* No satellite directory; must scan SATE chunks.  Only the draft's
+     * SAT2 chunks could say that there are satellites without them. */
+    if (srnx_has_any_chunk(srnx, "SAT2"))
+    {
+        srnx_errorf(srnx, "unsupported draft of SRNX 2.0, with SAT2 chunks");
+        return SRNX_CORRUPT;
+    }
     whence = srnx->next_offset;
     chunk_digest_length = rnx_digest_length(srnx->chunk_digest);
-    while (!srnx_find_chunk(srnx, "SATE", whence, &payload, &payload_len, NULL, &whence))
+    while (!(res = srnx_find_chunk(srnx, "SATE", whence, &payload,
+        &payload_len, NULL, &whence)))
     {
         if (payload_len < 4)
         {
@@ -1432,7 +1649,7 @@ int srnx_get_satellites(
         whence = (payload - srnx->data) + payload_len + chunk_digest_length;
     }
 
-    return 0;
+    return res == SRNX_NO_CHUNK ? 0 : res;
 }
 
 /** Find the SATE chunk for \a name.
@@ -1455,53 +1672,59 @@ static int64_t srnx_find_sate(
     /* Do we have a satellite directory? */
     if (srnx->sdir_offset > 0)
     {
-        /* Read payload length. */
-        rptr = srnx->data + srnx->sdir_offset + 4;
-        u64 = uleb128(&rptr);
-        if ((uint64_t)(rptr - srnx->data) + u64 > srnx->data_size)
-        {
-            return SRNX_CORRUPT;
-        }
-        res = verify_chunk_digest(srnx, srnx->data + srnx->sdir_offset);
+        const char *end;
+
+        res = srnx_chunk_at(srnx, "SDIR", (uint64_t)srnx->sdir_offset,
+            &rptr, &u64);
         if (res)
-            return res;
-        payload = rptr + u64;
+        {
+            if (res == SRNX_NO_CHUNK)
+                srnx_errorf(srnx, "no SDIR chunk at %"PRIi64, srnx->sdir_offset);
+            return res == SRNX_NO_CHUNK ? SRNX_CORRUPT : res;
+        }
+        end = rptr + u64;
 
         /* Skip the EPOC and EVTF chunk offsets. */
-        uleb128(&rptr);
-        uleb128(&rptr);
+        if (epoc_uleb128(&rptr, end, &u64) || epoc_uleb128(&rptr, end, &u64))
+        {
+            srnx_errorf(srnx, "undersized SDIR");
+            return SRNX_CORRUPT;
+        }
 
         /* Scan through the satellite directory. */
-        while (rptr + 3 < payload)
+        while (end - rptr > 3)
         {
-            res = !memcmp(rptr, name.name, 3);
+            const char *entry = rptr;
+
             rptr += 3;
-            u64 = uleb128(&rptr);
-            if (res)
+            if (epoc_uleb128(&rptr, end, &u64))
             {
-                /* Is the offset too large, or not pointing to a SATE? */
-                if ((u64 + 9 >= srnx->data_size)
-                    || memcmp(srnx->data + u64, "SATE", 4))
-                {
-                    return SRNX_CORRUPT;
-                }
-
-                /* Does the SATE payload start with this satellite name? */
-                payload = rptr = srnx->data + u64 + 4;
-                next = uleb128(&rptr);
-                if ((next < 4) || memcmp(rptr, name.name, sizeof name.name))
-                {
-                    return SRNX_CORRUPT;
-                }
-
-                /* Verify the SATE chunk digest. */
-                res = verify_chunk_digest(srnx, srnx->data + u64);
-                if (res)
-                    return res;
-
-                /* We found our winner. */
-                return u64;
+                srnx_errorf(srnx, "bad offset of %.3s in SDIR", entry);
+                return SRNX_CORRUPT;
             }
+            if (memcmp(entry, name.name, 3))
+                continue;
+
+            /* Is there a SATE chunk for this satellite? */
+            res = srnx_chunk_at(srnx, "SATE", u64, &payload, &next);
+            if (res && res != SRNX_NO_CHUNK)
+                return res;
+            if (res || next < 4
+                || memcmp(payload, name.name, sizeof name.name))
+            {
+                if (res && u64 < srnx->data_size && srnx->data_size - u64 >= 4
+                    && !memcmp(srnx->data + u64, "SAT2", 4))
+                    srnx_errorf(srnx, "unsupported draft of SRNX 2.0, with SAT2 chunks");
+                else
+                    srnx_errorf(srnx, "SDIR has a bad offset for %.3s", name.name);
+                return SRNX_CORRUPT;
+            }
+            return (int64_t)u64;
+        }
+        if (rptr != end)
+        {
+            srnx_errorf(srnx, "bad satellite entry in SDIR");
+            return SRNX_CORRUPT;
         }
     }
     else
@@ -1548,7 +1771,7 @@ static int64_t srnx_find_socd(
 {
     uint64_t u64;
     int64_t sate_offset, s64;
-    const char *rptr, *payload;
+    const char *rptr, *payload, *end;
     int s_idx, n_codes, ii, err;
 
     /* Do we have a SATE entry for this satellite? */
@@ -1557,10 +1780,10 @@ static int64_t srnx_find_socd(
     {
         return sate_offset;
     }
-    payload = srnx->data + sate_offset + 4;
-    u64 = uleb128(&payload);
+    if (srnx_chunk_length(srnx, (uint64_t)sate_offset, &payload, &u64))
+        return SRNX_CORRUPT;
     rptr = payload + 4; /* srnx_find_sate() confirms satellite name */
-    payload += u64 - 4; /* and that payload length >= 4 */
+    end = payload + u64; /* and that payload length >= 4 */
 
     /* How many codes for this satellite? */
     s_idx = srnx->sys_idx[name.name[0] & 31];
@@ -1574,7 +1797,12 @@ static int64_t srnx_find_socd(
     /* Search for the desired code. */
     for (ii = 0; ii < n_codes; ++ii)
     {
-        s64 = sleb128(&rptr);
+        if (epoc_sleb128(&rptr, end, &s64))
+        {
+            srnx_errorf(srnx, "corrupt SATE chunk: too few offsets for %.3s",
+                name.name);
+            return SRNX_CORRUPT;
+        }
 
         /* If the code doesn't match, keep going. */
         if (memcmp(&code, srnx->sys_info[s_idx].code + ii, sizeof code))
@@ -1592,6 +1820,13 @@ static int64_t srnx_find_socd(
         }
 
         /* Validate SOCD or SOC2 block is for the expected SV and observation. */
+        if (s64 < -sate_offset
+            || s64 > (int64_t)srnx->data_size - 5 - sate_offset)
+        {
+            srnx_errorf(srnx, "bad offset of %.3s for %.3s in SATE",
+                code.name, name.name);
+            return SRNX_CORRUPT;
+        }
         s64 += sate_offset;
         payload = srnx->data + s64;
         if (memcmp(payload, "SOCD", 4) && memcmp(payload, "SOC2", 4))
@@ -1600,8 +1835,8 @@ static int64_t srnx_find_socd(
                 s64, payload[0], payload[1], payload[2], payload[3], payload);
             return SRNX_CORRUPT;
         }
-        payload += 4;
-        u64 = uleb128(&payload);
+        if (srnx_chunk_length(srnx, (uint64_t)s64, &payload, &u64))
+            return SRNX_CORRUPT;
         if ((u64 < 8)
             || memcmp(payload, name.name, sizeof name)
             || memcmp(payload + 4, code.name, sizeof code))
@@ -2342,16 +2577,16 @@ static int soc2_open(
     memset(&pr, 0, sizeof pr);
 
     /* Mode value: SSI reference and predictor kind. */
-    mode = uleb128(&rptr);
+    if (epoc_uleb128(&rptr, payload_end, &mode))
+        goto corrupt;
     pr.kind = (int)(mode & 3);
     if (pr.kind == 3)
     {
-        u64 = uleb128(&rptr);
-        srnx_errorf(srnx, "unsupported SOC2 predictor kind %"PRIu64" at %"PRId64,
-            u64, chunk_offset);
+        srnx_errorf(srnx, "unsupported SOC2 predictor kind 3 at %"PRId64,
+            chunk_offset);
         return SRNX_CORRUPT;
     }
-    if ((mode >> 2) > (uint64_t)n_codes || rptr > payload_end)
+    if ((mode >> 2) > (uint64_t)n_codes)
         goto corrupt;
     ssi_ref = (int)(mode >> 2);
     if (ssi_ref && codes[ssi_ref - 1].name[0] != 'S')
@@ -2363,27 +2598,27 @@ static int soc2_open(
 
     /* SSIs (decoded later by srnx_read_obs_ssi_lli()). */
     ssi_offset = rptr - srnx->data;
-    u64 = uleb128(&rptr);
-    if (rptr > payload_end || u64 > (uint64_t)(payload_end - rptr))
+    if (epoc_uleb128(&rptr, payload_end, &u64)
+        || u64 > (uint64_t)(payload_end - rptr))
         goto corrupt;
     rptr += u64;
 
     /* Predictor fields. */
     if (pr.kind != SRNX_PRED_NONE)
     {
-        u64 = uleb128(&rptr);
-        pr.num = sleb128(&rptr);
-        pr.den = uleb128(&rptr);
+        if (epoc_uleb128(&rptr, payload_end, &u64)
+            || epoc_sleb128(&rptr, payload_end, &pr.num)
+            || epoc_uleb128(&rptr, payload_end, &pr.den))
+            goto corrupt;
         if (pr.kind == SRNX_PRED_RATE)
         {
-            uint64_t stencil = uleb128(&rptr);
-            pr.max_span = uleb128(&rptr);
-            if (stencil > 2)
+            uint64_t stencil;
+            if (epoc_uleb128(&rptr, payload_end, &stencil) || stencil > 2
+                || epoc_uleb128(&rptr, payload_end, &pr.max_span))
                 goto corrupt;
             pr.stencil = (int)stencil;
         }
-        if (rptr > payload_end || u64 >= (uint64_t)n_codes
-            || (int)u64 == obs_idx || pr.den == 0)
+        if (u64 >= (uint64_t)n_codes || (int)u64 == obs_idx || pr.den == 0)
             goto corrupt;
         pr.ref = (int)u64;
         if (depth >= 2)
@@ -2394,8 +2629,8 @@ static int soc2_open(
     }
 
     /* Packed observation data header. */
-    u64 = uleb128(&rptr);
-    if (rptr > payload_end || u64 > (uint64_t)(payload_end - rptr))
+    if (epoc_uleb128(&rptr, payload_end, &u64)
+        || u64 > (uint64_t)(payload_end - rptr))
         goto corrupt;
     data_end = rptr + u64;
     scale_order = uleb128(&rptr);
@@ -2519,28 +2754,24 @@ static int srnx_open_obs_internal(
     }
 
     /* How big is the SOCD payload? */
-    rptr = srnx->data + socd_offset + 4;
-    u64 = uleb128(&rptr);
-    if (u64 > (uint64_t)(srnx->data + srnx->data_size - rptr))
-    {
-        srnx_errorf(srnx, "oversize SOCD at %"PRId64, socd_offset);
+    if (srnx_chunk_length(srnx, (uint64_t)socd_offset, &rptr, &u64))
         return SRNX_CORRUPT;
-    }
     payload_end = rptr + u64;
     rptr += 8; /* srnx_find_socd() verifies observation name */
 
     /* Read number of observations. */
-    n_values = 1 + uleb128(&rptr);
-    if (n_values > INT_MAX || rptr > payload_end)
+    if (epoc_uleb128(&rptr, payload_end, &n_values) || n_values >= INT_MAX)
     {
         srnx_errorf(srnx, "oversize observation count at %"PRId64, socd_offset);
         return SRNX_CORRUPT;
     }
 
+    ++n_values;
+
     /* Skip LLI indicators. */
     lli_offset = rptr - srnx->data;
-    u64 = uleb128(&rptr);
-    if (u64 > (uint64_t)(srnx->data + srnx->data_size - rptr))
+    if (epoc_uleb128(&rptr, payload_end, &u64)
+        || u64 > (uint64_t)(payload_end - rptr))
     {
         srnx_errorf(srnx, "oversize LLI set at %"PRId64, socd_offset);
         return SRNX_CORRUPT;
@@ -2555,8 +2786,8 @@ static int srnx_open_obs_internal(
     }
 
     /* Then skip SSI indicators. */
-    u64 = uleb128(&rptr);
-    if (u64 > (uint64_t)(srnx->data + srnx->data_size - rptr))
+    if (epoc_uleb128(&rptr, payload_end, &u64)
+        || u64 > (uint64_t)(payload_end - rptr))
     {
         srnx_errorf(srnx, "oversize SSI set at %"PRId64, socd_offset);
         return SRNX_CORRUPT;
@@ -2564,8 +2795,8 @@ static int srnx_open_obs_internal(
     rptr += u64;
 
     /* How long is the packed observation data? */
-    u64 = uleb128(&rptr);
-    if (u64 > (uint64_t)(srnx->data + srnx->data_size - rptr))
+    if (epoc_uleb128(&rptr, payload_end, &u64)
+        || u64 > (uint64_t)(payload_end - rptr))
     {
         srnx_errorf(srnx, "oversize observation set at %"PRId64, socd_offset);
         return SRNX_CORRUPT;
@@ -2573,8 +2804,8 @@ static int srnx_open_obs_internal(
     data_end = rptr - srnx->data + u64;
 
     /* Read the scale-presence and order value. */
-    scale_order = uleb128(&rptr);
-    if (scale_order > 15 || rptr > srnx->data + srnx->data_size)
+    if (epoc_uleb128(&rptr, srnx->data + data_end, &scale_order)
+        || scale_order > 15)
     {
         srnx_errorf(srnx, "oversize order value at %"PRId64, socd_offset);
         return SRNX_CORRUPT;
@@ -2584,8 +2815,8 @@ static int srnx_open_obs_internal(
     scale = 1;
     if (scale_order & 8)
     {
-        scale = uleb128(&rptr);
-        if (scale > 1000000000 || rptr > srnx->data + srnx->data_size)
+        if (epoc_uleb128(&rptr, srnx->data + data_end, &scale)
+            || scale > 1000000000)
         {
             srnx_errorf(srnx, "oversize scale at %"PRId64, socd_offset);
             return SRNX_CORRUPT;
@@ -3323,34 +3554,37 @@ int srnx_get_presence_runs(
     int64_t sate_offset;
     uint64_t payload_len, n_runs;
     const char *rptr, *payload_end;
-    int ii, epoch, obs_count;
+    int ii, epoch, obs_count, res;
 
     /* Find the SATE chunk. */
     sate_offset = srnx_find_sate(srnx, name);
     if (sate_offset < 0)
         return sate_offset;
+    res = srnx_count_epochs(srnx);
+    if (res)
+        return res;
 
     /* Read SATE payload. */
-    rptr = srnx->data + sate_offset + 4;
-    payload_len = uleb128(&rptr);
+    if (srnx_chunk_length(srnx, (uint64_t)sate_offset, &rptr, &payload_len))
+        return SRNX_CORRUPT;
     payload_end = rptr + payload_len;
 
     /* Skip satellite name (4 bytes). */
     rptr += 4;
 
     /* Skip SLEB128 signal offsets. */
-    for (ii = 0; ii < n_signals; ++ii)
+    for (ii = 0; ii < n_signals && rptr < payload_end; ++ii)
         sleb128(&rptr);
 
-    if (rptr >= payload_end)
+    if (ii < n_signals || epoc_uleb128(&rptr, payload_end, &n_runs))
     {
         srnx_errorf(srnx, "corrupt SATE chunk: no epoch presence data");
         return SRNX_CORRUPT;
     }
 
     /* Parse epoch presence RLE. */
-    n_runs = uleb128(&rptr) + 1;
-    if (n_runs > srnx->data_size)
+    ++n_runs;
+    if (n_runs == 0 || n_runs > (uint64_t)(payload_end - rptr) / 2)
     {
         srnx_errorf(srnx, "too many runs of epoch presence");
         return SRNX_CORRUPT;
@@ -3368,33 +3602,25 @@ int srnx_get_presence_runs(
 
     epoch = 0;
     obs_count = 0;
-    for (ii = 0; ii < (int)n_runs && rptr < payload_end; ++ii)
+    for (ii = 0; ii < (int)n_runs; ++ii)
     {
-        uint64_t absent_val = uleb128(&rptr);
-        if (absent_val > (uint64_t)(INT_MAX - epoch))
+        uint64_t absent_val, present_val;
+        if (epoc_uleb128(&rptr, payload_end, &absent_val)
+            || epoc_uleb128(&rptr, payload_end, &present_val))
         {
-            srnx_errorf(srnx, "absence value too long");
+            srnx_errorf(srnx, "corrupt SATE chunk: too few runs of epochs");
             return SRNX_CORRUPT;
         }
-        int absent = (int)absent_val;
-        int present;
+        if (absent_val >= (uint64_t)(srnx->n_epochs - epoch)
+            || present_val >= (uint64_t)(srnx->n_epochs - epoch) - absent_val)
+        {
+            srnx_errorf(srnx, "epoch presence for %.3s goes past the last of %"
+                PRIi64" epochs", name.name, srnx->n_epochs);
+            return SRNX_CORRUPT;
+        }
+        int present = (int)present_val + 1;
 
-        epoch += absent;
-
-        if (rptr >= payload_end)
-            break;
-        uint64_t present_val = uleb128(&rptr) + 1;
-        if (present_val > INT_MAX)
-        {
-            srnx_errorf(srnx, "presence run too long");
-            return SRNX_CORRUPT;
-        }
-        present = (int)present_val;
-        if (present > INT_MAX - epoch)
-        {
-            srnx_errorf(srnx, "presence run too long");
-            return SRNX_CORRUPT;
-        }
+        epoch += (int)absent_val;
 
         /* Grow *p_runs if needed. */
         if (*p_n_runs >= *p_alloc)
@@ -3498,7 +3724,12 @@ static int load_columns(const char *filename, struct rinex_data *out,
     res = srnx_open(&srnx, filename, 0);
     if (res)
     {
-        snprintf(out->error, sizeof out->error, "srnx_open failed: %d", res);
+        const char *err = srnx ? srnx_error(srnx) : NULL;
+        if (err)
+            snprintf(out->error, sizeof out->error, "%s", err);
+        else
+            snprintf(out->error, sizeof out->error, "srnx_open failed: %d", res);
+        srnx_close(srnx);
         return res;
     }
 
@@ -3767,6 +3998,8 @@ out:
     free(epochs);
     if (srnx)
     {
+        if (res && !srnx->errmsg[0])
+            srnx_errorf(srnx, "SRNX error %d", res);
         strncpy(out->error, srnx->errmsg, sizeof out->error);
         srnx_close(srnx);
     }

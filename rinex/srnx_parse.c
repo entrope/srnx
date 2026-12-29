@@ -353,7 +353,9 @@ static int srnx_v1_load_events(struct srnx_v1_parser *p)
 
     if (res != SRNX_NO_CHUNK)
     {
-        rnx_errorf(&p->base, "srnx_next_special_event failed: %d", res);
+        const char *err = srnx_error(p->srnx);
+        rnx_errorf(&p->base, "srnx_next_special_event failed: %s (%d)",
+            err ? err : "unknown error", res);
         return RINEX_ERR_BAD_FORMAT;
     }
     return RINEX_SUCCESS;
@@ -371,7 +373,9 @@ static int srnx_v1_load_sats(struct srnx_v1_parser *p)
     res = srnx_get_satellites(p->srnx, &sat_names, &n_sat_names);
     if (res)
     {
-        rnx_errorf(&p->base, "srnx_get_satellites failed: %d", res);
+        const char *err = srnx_error(p->srnx);
+        rnx_errorf(&p->base, "srnx_get_satellites failed: %s (%d)",
+            err ? err : "no details", res);
         return RINEX_ERR_BAD_FORMAT;
     }
 
@@ -413,8 +417,10 @@ static int srnx_v1_load_sats(struct srnx_v1_parser *p)
             &sv->when, &sv->when_used, &sv->when_alloc, &sv->obs_used);
         if (res)
         {
+            const char *err = srnx_error(p->srnx);
             free(sat_names);
-            rnx_errorf(&p->base, "srnx_get_presence_runs failed for %.3s: %d", name.name, res);
+            rnx_errorf(&p->base, "srnx_get_presence_runs failed for %.3s: %s (%d)",
+                name.name, err ? err : "unknown error", res);
             return RINEX_ERR_BAD_FORMAT;
         }
         ++p->n_sats;
@@ -829,7 +835,8 @@ const char *srnx_open_parser(
 
     res = srnx_get_epochs(p->srnx, &p->epochs, &n_epochs);
     if (res)
-        return rnx_errorf(&p->base, "srnx_get_epochs failed: %d", res);
+        return rnx_errorf(&p->base, "srnx_get_epochs failed: %d: %s", res,
+            srnx_error(p->srnx));
     p->n_epochs = n_epochs;
 
     res = srnx_v1_load_events(p);

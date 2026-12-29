@@ -93,6 +93,9 @@ const char *srnx_error(const struct srnx_reader *srnx);
 
 /** Opens a new SRNX reader by file name.
  *
+ * This library cannot read a chunk with a payload of more than INT_MAX
+ * bytes, although the format allows one.
+ *
  * \param[in,out] p_srnx Pointer to SRNX reader object.  If this is not
  *   null on entry, the old object is destroyed.
  * \param[in] filename Name of SRNX file on a local filesystem.
@@ -159,7 +162,8 @@ int srnx_get_epochs(
  * \param[in,out] p_event Receives pointer to special event text.
  *   Must be initialized to \a NULL to (re-)start iteration over events.
  * \param[out] event_len Number of bytes valid at \a *p_event.
- * \param[out] epoch_event Receives index of "before epoch" counter.
+ * \param[out] epoch_index Receives the number of epochs in EPOC/EPO2 that are
+ *   before this event.  An index past the last epoch is an error.
  * \returns Zero on success, non-zero on error.
  */
 int srnx_next_special_event(

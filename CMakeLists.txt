@@ -317,6 +317,17 @@ add_test(NAME zero_obs_std COMMAND test_zero_obs)
 set_property(TEST zero_obs_std PROPERTY LABELS function)
 set_property(TEST zero_obs_std PROPERTY ENVIRONMENT "RINEX_SIMD=std")
 
+add_executable(test_srnx_spec test/test_srnx_spec.c)
+target_link_libraries(test_srnx_spec rinex tap)
+target_compile_definitions(test_srnx_spec PRIVATE
+    RNX2SRNX_PATH="$<TARGET_FILE:rnx2srnx>"
+    SRNX2RNX_PATH="$<TARGET_FILE:srnx2rnx>"
+    SRNX_SCAN_PATH="$<TARGET_FILE:srnx_scan>"
+    RNXCMP_PATH="$<TARGET_FILE:rnxcmp>")
+add_dependencies(test_srnx_spec rnx2srnx srnx2rnx srnx_scan rnxcmp)
+add_test(NAME srnx_spec COMMAND test_srnx_spec)
+set_property(TEST srnx_spec PROPERTY LABELS function)
+
 # Run each test in its own directory.  Tests write temporary files with
 # fixed names, and some programs are run by more than one test, so this
 # lets ctest -j run them at the same time.  Keep this after every add_test().
