@@ -269,6 +269,11 @@ The `RHDR` payload is simply the RINEX 2.x, 3.x or 4.x file header,
 including the newline following the END OF HEADER label.
 Each newline is represented as a single line feed (LF, '\n'; Unix style).
 
+The header MUST NOT list an observation code more than once for a satellite
+system, because readers identify each signal by its code.
+An encoder SHOULD reject a RINEX file with such a header, rather than guess
+which of the observations with the same code to keep.
+
 ### EPO2 Chunk
 
 The `EPO2` payload describes the epochs with observations, which are those

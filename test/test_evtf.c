@@ -513,6 +513,53 @@ static int run_status(const char *cmd)
     return WIFEXITED(res) ? WEXITSTATUS(res) : -1;
 }
 
+/** Checks that rnx2srnx refuses a header that lists codes twice, and names
+ * each of them once. */
+static void test_repeated_codes(void)
+{
+    static const char v2_text[] =
+        "     2.11           OBSERVATION DATA    G (GPS)             RINEX VERSION / TYPE\n"
+        "     3    C1    L1    C1                                    # / TYPES OF OBSERV\n"
+        "                                                            END OF HEADER\n"
+        " 24 10  1  0  0  0.0000000  0  1G01\n"
+        "  20001000.000   100005000.000    20001001.000\n";
+    /* G and J may have the same codes as each other. */
+    static const char v3_text[] =
+        "     3.04           OBSERVATION DATA    M                   RINEX VERSION / TYPE\n"
+        "G    2 C1C L1C                                              SYS / # / OBS TYPES\n"
+        "J    6 C1C L1C C1X C1C L1C C1C                              SYS / # / OBS TYPES\n"
+        "                                                            END OF HEADER\n"
+        "> 2024 10 01 00 00  0.0000000  0  1\n"
+        "J01  40001000.000   200005000.000    40001001.000\n";
+    static const struct
+    {
+        const char *text, *want;
+    } cases[] = {
+        { v2_text, "evtf_test.rnx: header lists observation code 'C1' 2 times\n"
+            "evtf_test.rnx: not converted" },
+        { v3_text,
+            "evtf_test.rnx: header lists observation code 'C1C' 3 times for J\n"
+            "evtf_test.rnx: header lists observation code 'L1C' 2 times for J\n"
+            "evtf_test.rnx: not converted" },
+    };
+    char cmd[1024];
+    int ii;
+
+    for (ii = 0; ii < 2; ++ii)
+    {
+        write_file("evtf_test.rnx", cases[ii].text);
+        remove("evtf_test.srnx");
+        snprintf(cmd, sizeof cmd, "%s %s evtf_test.rnx evtf_test.srnx",
+            RNX2SRNX_PATH, g_convert_args);
+        ok(output_has(cmd, cases[ii].want), "rnx2srnx names the repeated codes"
+            " of RINEX %d", ii + 2);
+        ok(run_status(cmd) == EXIT_FAILURE
+            && access("evtf_test.srnx", F_OK) != 0,
+            "rnx2srnx refuses them, and leaves no output");
+    }
+    remove("evtf_test.rnx");
+}
+
 /** Checks that rnx2srnx_search counts as many bytes for \a input as
  * rnx2srnx writes with the same block sizes. */
 static void check_estimate(const char *input, const char *what)
@@ -1106,6 +1153,7 @@ int main(int argc, char *argv[])
     test_crx_text(tc_v2_rnx, tc_v2_crx, 3, 3);
     test_crx_text(tc_v3_rnx, tc_v3_crx, 3, 1);
     test_new_code();
+    test_repeated_codes();
     test_old_restart(2);
     test_old_restart(3);
     test_long_restart();

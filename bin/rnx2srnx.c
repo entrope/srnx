@@ -4882,6 +4882,48 @@ static int find_late_epoch(const struct rinex_data *data)
     return -1;
 }
 
+/** Reports each observation code that the header of \a data lists more than
+ * once for a satellite system.  SRNX readers find signals by code, so they
+ * would give one signal's values for the other.
+ * Returns the number of codes reported. */
+static int report_repeated_codes(const char input_name[],
+    const struct rinex_data *data)
+{
+    int sys_idx, ii, jj, count = 0;
+
+    for (sys_idx = 0; sys_idx < 32; ++sys_idx)
+    {
+        const struct rinex_system_data *p_sys = &data->sys[sys_idx];
+
+        /* RINEX 2 has one list, for every system. */
+        if (sys_idx && p_sys->obs == data->sys[0].obs)
+            continue;
+        for (ii = 0; ii < p_sys->n_obs; ++ii)
+        {
+            int times = 1, seen = 0;
+
+            for (jj = 0; jj < p_sys->n_obs; ++jj)
+            {
+                if (jj == ii || memcmp(p_sys->obs[ii], p_sys->obs[jj], 4))
+                    continue;
+                seen |= jj < ii;
+                times++;
+            }
+            if (times == 1 || seen)
+                continue;
+            if (sys_idx)
+                fprintf(stderr, "%s: header lists observation code '%.4s'"
+                    " %d times for %c\n", input_name, p_sys->obs[ii], times,
+                    sys_idx + '@');
+            else
+                fprintf(stderr, "%s: header lists observation code '%.4s'"
+                    " %d times\n", input_name, p_sys->obs[ii], times);
+            count++;
+        }
+    }
+    return count;
+}
+
 /* Doc comment in rnx2srnx.h. */
 int rnx2srnx(const char input_name[], struct rinex_data *p_data,
     const char output_name[], const struct aux_chunk *aux, int n_aux)
@@ -4920,6 +4962,13 @@ int rnx2srnx(const char input_name[], struct rinex_data *p_data,
         char when[64];
         fprintf(stderr, "%s: epoch %s is past the end of the day\n",
             input_name, rnx_format_epoch(when, &data.epoch[ii]));
+        status = 1; goto done;
+    }
+
+    if (report_repeated_codes(input_name, &data))
+    {
+        fprintf(stderr, "%s: not converted, because SRNX cannot tell"
+            " observations with the same code apart\n", input_name);
         status = 1; goto done;
     }
 

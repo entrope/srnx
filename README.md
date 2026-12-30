@@ -226,6 +226,10 @@ contents need.
 `rnx2srnx` never overwrites an existing file; it fails if the output
 file already exists.
 
+It also fails, and names the codes, if the header lists an observation code
+more than once for a satellite system.  SRNX identifies observations by code,
+so it cannot tell those apart.
+
 SRNX input (plain, compressed or on stdin) is re-encoded to a new file,
 which must be named explicitly for an `input.srnx`, if it is older than
 the version being written, has flag-1 epochs in EVTF that can become
