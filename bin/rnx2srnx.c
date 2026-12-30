@@ -3766,6 +3766,33 @@ static int clock_applies(const struct sv_plan *plan, int obs_idx, int column)
         : sp->pred.kind == SRNX_PRED_RATE;
 }
 
+/** Returns the signal of \a plan to estimate clock column \a column from, or
+ * -1 if there is none.  For Doppler, that is one on the band of the reference
+ * phase if possible: receivers often measure both well for the same band. */
+static int clock_source(const struct sv_plan *plan, int column)
+{
+    int jj, best = -1;
+
+    for (jj = 0; jj < plan->p_sys->n_obs; ++jj)
+    {
+        int phase = plan->plans[jj].phase;
+
+        if (column == CLOCK_DOPPLER)
+        {
+            if (plan->sv->start[jj] < 0 || plan->p_sys->obs[jj][0] != 'D'
+                || !plan->plans[jj].freq || phase < 0)
+                continue;
+            if (plan->p_sys->obs[jj][1] == plan->p_sys->obs[phase][1])
+                return jj;
+        }
+        else if (!clock_applies(plan, jj, column))
+            continue;
+        if (best < 0)
+            best = jj;
+    }
+    return best;
+}
+
 /** Estimates a clock column.
  *
  * \a vals[] has a value for each epoch of each satellite, one satellite
@@ -3899,12 +3926,18 @@ static void clock_changes(const struct rinex_data *data,
     int64_t *seq, int64_t *vals)
 {
     const struct soc2_plan *sp = &plan->plans[obs_idx];
-    const int64_t *obs = data->obs + plan->sv->start[obs_idx];
+    const int64_t *obs = data->obs + plan->sv->start[obs_idx], *ref_vals = NULL;
     const int64_t *t7 = plan->t7;
     int count = plan->sv->obs_used, kk;
+    struct soc2_pred pred = {.den = 1};
 
-    soc2_build_seq(seq, obs, count, 1, &sp->pred,
-        column == CLOCK_PHASE ? NULL : data->obs + plan->sv->start[sp->pred.ref], t7);
+    if (column == CLOCK_DOPPLER)
+    {
+        soc2_from_phase(&pred, 'D', sp->freq, sp->phase,
+            plan->plans[sp->phase].freq, RNX_TICKS_PER_SEC_E12);
+        ref_vals = data->obs + plan->sv->start[sp->phase];
+    }
+    soc2_build_seq(seq, obs, count, 1, &pred, ref_vals, t7);
     for (kk = 0; kk < count; ++kk)
     {
         if (seq[kk] <= SOC2_UNPRED || llabs(seq[kk]) > CLOCK_LIMIT)
@@ -3932,7 +3965,8 @@ static void clock_changes(const struct rinex_data *data,
  * Returns the step (scale) of its values, 0 if there is no such column, or
  * -1 if out of memory. */
 static int64_t estimate_clock(const struct rinex_data *data,
-    const struct sv_plan *svp, int n_svp, int column, int64_t *values)
+    const struct sv_plan *svp, int n_svp, int column, int *p_sats,
+    int users, int64_t *values)
 {
     size_t *first, total = 0;
     int64_t *vals, *seq, spread = 0, step = -1, limit, interval = 0;
@@ -3952,10 +3986,8 @@ static int64_t estimate_clock(const struct rinex_data *data,
         const struct rinex_satellite_data *sv = svp[ii].sv;
         size_t pos = first[n_sats];
 
-        for (jj = 0; jj < svp[ii].p_sys->n_obs; ++jj)
-            if (clock_applies(&svp[ii], jj, column))
-                break;
-        if (jj == svp[ii].p_sys->n_obs)
+        jj = clock_source(&svp[ii], column);
+        if (jj < 0)
             continue;
         for (kk = 0; kk < sv->when_used; ++kk)
             for (ee = sv->when[kk].start; ee < sv->when[kk].end; ++ee)
@@ -3979,6 +4011,9 @@ static int64_t estimate_clock(const struct rinex_data *data,
     step = sats <= 0 ? sats : 1;
     if (step <= 0)
         goto done;
+    *p_sats = sats;
+    if (users == 0)
+        users = sats;
 
     /* The phase changes were third differences, so undo that. */
     if (column == CLOCK_PHASE)
@@ -4009,14 +4044,9 @@ static int64_t estimate_clock(const struct rinex_data *data,
      * and a satellite's standard deviation is about 1.5 times the spread. */
     spread = spread > 1000000 ? 1000000 : spread;
     limit = spread * spread * 27 / (column == CLOCK_PHASE ? 20 : 1)
-        / (sats > 1 ? sats - 1 : 1);
-    while (step < 1000000)
-    {
-        int64_t next = step % 9 == 2 ? step / 2 * 5 : step * 2;
-        if (next * next > limit)
-            break;
-        step = next;
-    }
+        / (users > 1 ? users - 1 : 1);
+    while (step < 1000000 && (step + 1) * (step + 1) <= limit)
+        step++;
     for (ee = 0; ee < n_epochs; ++ee)
         values[ee] = rnx_rdiv128(values[ee], step) * step;
 
@@ -4041,6 +4071,79 @@ static int64_t *clock_at_satellite(const struct rinex_satellite_data *sv,
     return res;
 }
 
+/** Plans to use clock column \a column, which is \a values[], as column number
+ * \a index of the RCLK chunk, for each signal in \a svp[] that is smaller with
+ * it.  \a old[] receives the predictors that this replaced, or their kind is -1
+ * for other signals.  \a *p_users receives the mean number of signals that use
+ * the column at each epoch.
+ * Returns the estimated number of bytes saved. */
+static double use_clock(const struct rinex_data *data, struct sv_plan *svp,
+    int n_svp, int column, int index, const int64_t *values,
+    struct soc2_pred *old, int *p_users)
+{
+    /* RCLK is only in files with SOC3 and EPO2. */
+    const int64_t ticks = RNX_TICKS_PER_SEC_E12;
+    int64_t *work = NULL, used = 0;
+    double saved = 0;
+    int ii, jj;
+
+    for (ii = 0; ii < n_svp; ++ii)
+    {
+        struct sv_plan *plan = &svp[ii];
+
+        free(plan->clock[column]);
+        plan->clock[column] = clock_at_satellite(plan->sv, values);
+        work = xrealloc(work, 12 * (size_t)plan->sv->obs_used * sizeof *work);
+        for (jj = 0; jj < plan->p_sys->n_obs; ++jj, ++old)
+        {
+            struct soc2_plan *sp = &plan->plans[jj];
+            struct soc2_pred pred = sp->pred;
+            int64_t div = gcd(sp->freq, CLOCK_FREQ_HZ);
+            double before, after;
+
+            old->kind = -1;
+            /* A Doppler that was to be predicted from another may be smaller
+             * with the carrier phase and clock together. */
+            if (column == CLOCK_DOPPLER && sp->pred.kind == SRNX_PRED_VALUE
+                && plan->p_sys->obs[jj][0] == 'D' && sp->freq && sp->phase >= 0)
+                soc2_from_phase(&pred, 'D', sp->freq, sp->phase,
+                    plan->plans[sp->phase].freq, ticks);
+            else if (!clock_applies(plan, jj, column))
+                continue;
+            pred.kind = column == CLOCK_PHASE ? SRNX_PRED_CLOCK
+                : SRNX_PRED_RATE_CLOCK;
+            pred.clock = index;
+            pred.clock_num = sp->freq / div;
+            pred.clock_den = (uint64_t)(CLOCK_FREQ_HZ / div);
+            pred.clock_vals = plan->clock[column];
+            before = soc2_signal_bytes(work, data, plan->sv, jj, &sp->scale,
+                &sp->pred, plan->t7);
+            after = soc2_signal_bytes(work, data, plan->sv, jj, &sp->scale,
+                &pred, plan->t7);
+            if (after >= before)
+                continue;
+            saved += before - after;
+            used += plan->sv->obs_used;
+            *old = sp->pred;
+            sp->pred = pred;
+        }
+    }
+    free(work);
+    *p_users = (int)(used / data->epoch_used);
+    return saved;
+}
+
+/** Undoes what use_clock() did to the predictors in \a svp[]. */
+static void unuse_clock(struct sv_plan *svp, int n_svp, const struct soc2_pred *old)
+{
+    int ii, jj;
+
+    for (ii = 0; ii < n_svp; ++ii)
+        for (jj = 0; jj < svp[ii].p_sys->n_obs; ++jj, ++old)
+            if (old->kind >= 0)
+                svp[ii].plans[jj].pred = *old;
+}
+
 /** Estimates the receiver clock columns, and writes those that save more
  * than they cost in an RCLK chunk, updating the plans in \a svp[] to use
  * them. */
@@ -4049,68 +4152,40 @@ static void write_rclk_chunk(struct mmbuf *mm, struct rnx2srnx_scratch *scratch,
 {
     struct wbuf payload, columns, packed;
     struct rnx_rational scale = { 1, 1, 0 };
-    /* RCLK is only in files with SOC3 and EPO2. */
-    const int64_t ticks = RNX_TICKS_PER_SEC_E12;
-    int64_t *values, *scaled, *work = NULL, step;
-    int column, n_columns = 0, ii, jj, ee;
+    struct soc2_pred *old;
+    int64_t *values, *scaled, step;
+    size_t n_signals = 0;
+    int column, n_columns = 0, ii, ee;
 
     if (data->epoch_used <= 0)
         return;
+    for (ii = 0; ii < n_svp; ++ii)
+        n_signals += (size_t)svp[ii].p_sys->n_obs;
+    old = xrealloc(NULL, (n_signals + 1) * sizeof *old);
     values = xrealloc(NULL, 2 * (size_t)data->epoch_used * sizeof *values);
     scaled = values + data->epoch_used;
     wbuf_init(&columns);
     for (column = 0; column < CLOCK_N_COLUMNS; ++column)
     {
-        double saved = 0;
-        struct soc2_pred **changed = NULL, *old = NULL;
-        int n_changed = 0;
+        double saved;
+        int users, sats;
 
-        step = estimate_clock(data, svp, n_svp, column, values);
+        step = estimate_clock(data, svp, n_svp, column, &sats, 0, values);
         if (step < 0)
             fail_and_exit("Out of memory");
         if (step == 0)
             continue;
-
-        for (ii = 0; ii < n_svp; ++ii)
+        saved = use_clock(data, svp, n_svp, column, n_columns, values, old, &users);
+        /* If satellites have several signals that use this column, it is worth
+         * a finer step. */
+        if (users > sats + sats / 2)
         {
-            work = xrealloc(work, 12 * (size_t)svp[ii].sv->obs_used * sizeof *work);
-            for (jj = 0; jj < svp[ii].p_sys->n_obs; ++jj)
-            {
-                struct soc2_plan *sp = &svp[ii].plans[jj];
-                struct soc2_pred pred = sp->pred;
-                int64_t div = gcd(sp->freq, CLOCK_FREQ_HZ);
-                double before, after;
-
-                /* A Doppler that was to be predicted from another may be
-                 * smaller with the carrier phase and clock together. */
-                if (column == CLOCK_DOPPLER && sp->pred.kind == SRNX_PRED_VALUE
-                    && svp[ii].p_sys->obs[jj][0] == 'D' && sp->freq
-                    && sp->phase >= 0)
-                    soc2_from_phase(&pred, 'D', sp->freq, sp->phase,
-                        svp[ii].plans[sp->phase].freq, ticks);
-                else if (!clock_applies(&svp[ii], jj, column))
-                    continue;
-                if (!svp[ii].clock[column])
-                    svp[ii].clock[column] = clock_at_satellite(svp[ii].sv, values);
-                pred.kind = column == CLOCK_PHASE ? SRNX_PRED_CLOCK
-                    : SRNX_PRED_RATE_CLOCK;
-                pred.clock = n_columns;
-                pred.clock_num = sp->freq / div;
-                pred.clock_den = (uint64_t)(CLOCK_FREQ_HZ / div);
-                pred.clock_vals = svp[ii].clock[column];
-                before = soc2_signal_bytes(work, data, svp[ii].sv, jj, &sp->scale,
-                    &sp->pred, svp[ii].t7);
-                after = soc2_signal_bytes(work, data, svp[ii].sv, jj, &sp->scale,
-                    &pred, svp[ii].t7);
-                if (after >= before)
-                    continue;
-                saved += before - after;
-                changed = xrealloc(changed, ((size_t)n_changed + 1) * sizeof *changed);
-                old = xrealloc(old, ((size_t)n_changed + 1) * sizeof *old);
-                changed[n_changed] = &sp->pred;
-                old[n_changed++] = sp->pred;
-                sp->pred = pred;
-            }
+            unuse_clock(svp, n_svp, old);
+            step = estimate_clock(data, svp, n_svp, column, &sats, users, values);
+            if (step <= 0)
+                fail_and_exit("Out of memory");
+            saved = use_clock(data, svp, n_svp, column, n_columns, values, old,
+                &users);
         }
 
         for (ee = 0; ee < data->epoch_used; ++ee)
@@ -4127,13 +4202,8 @@ static void write_rclk_chunk(struct mmbuf *mm, struct rnx2srnx_scratch *scratch,
             n_columns++;
         }
         else
-        {
-            for (ii = 0; ii < n_changed; ++ii)
-                *changed[ii] = old[ii];
-        }
+            unuse_clock(svp, n_svp, old);
         wbuf_free(&packed);
-        free(changed);
-        free(old);
     }
 
     if (n_columns > 0)
@@ -4146,7 +4216,7 @@ static void write_rclk_chunk(struct mmbuf *mm, struct rnx2srnx_scratch *scratch,
     }
     wbuf_free(&columns);
     free(values);
-    free(work);
+    free(old);
 }
 
 /* ---- Write SATE chunk ---- */

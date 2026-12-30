@@ -414,10 +414,14 @@ only needs to follow the unpredictable part of the clock.
 1. Round the column to a step (its scale) that is small beside the noise
    of one satellite's phase.
    A coarser step makes this chunk smaller, but adds noise to every
-   signal that uses it.
+   signal that uses it, so the best step gets finer as more signals do.
 
 For Doppler, it does the same with the differences between Doppler and
 its kind 2 predictions, without taking third differences or summing.
+It uses one Doppler of each satellite, on the band of the reference phase
+if there is one.
+If each satellite has several Doppler signals that use the column, it
+rounds the column to a finer step.
 
 An encoder SHOULD omit a column that does not save more than its size,
 which is typical for a receiver with a very stable external clock.
