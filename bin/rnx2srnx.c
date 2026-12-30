@@ -3677,6 +3677,14 @@ static size_t write_soc_chunk(struct mmbuf *mm,
  * may not reach beyond it. */
 #define CLOCK_LIMIT ((int64_t)1 << 50)
 
+/* A satellite's noise near one epoch is averaged with this many values of its
+ * noise over the whole file, because there may be few values nearby. */
+#define CLOCK_NOISE_PRIOR 10
+
+/* Distances from the mean count as at most this when finding noise, so that
+ * weights are never zero. */
+#define CLOCK_MAX_NOISE ((int64_t)1 << 21)
+
 /* What is planned for the signals of one satellite. */
 struct sv_plan
 {
@@ -3804,8 +3812,9 @@ static int clock_source(const struct sv_plan *plan, int column)
  *
  * This finds what is common to the satellites at each epoch: the mean of
  * their changes, less each satellite's own smooth part, without outliers
- * such as cycle slips.  Only integers are used, so that every build
- * writes the same bytes.
+ * such as cycle slips.  Each satellite's weight is the inverse square of its
+ * recent noise, because those near the horizon are much noisier than others.
+ * Only integers are used, so that every build writes the same bytes.
  *
  * Writes the common part to \a common[], and to \a *p_spread the typical
  * distance of a satellite from it.
@@ -3815,16 +3824,18 @@ static int estimate_common(const int64_t *vals, const int *when,
     int64_t *common, int64_t *p_spread)
 {
     size_t total = first[n_sats], *row, *order, pos, used = 0;
-    int64_t *own, *sorted;
+    int64_t *own, *weight, *away, *sorted;
     int ii, ee, ss, round, rows = 0;
     char *good;
 
     row = calloc((size_t)n_epochs + 2, sizeof *row);
     order = malloc((total + 1) * sizeof *order);
     own = calloc(total + 1, sizeof *own);
+    weight = malloc((total + 1) * sizeof *weight);
+    away = malloc((total + 1) * sizeof *away);
     sorted = malloc((2 * (size_t)n_sats + (size_t)n_epochs + 1) * sizeof *sorted);
     good = malloc(total + 1);
-    if (!row || !order || !own || !sorted || !good)
+    if (!row || !order || !own || !weight || !away || !sorted || !good)
     {
         rows = -1;
         goto done;
@@ -3840,6 +3851,10 @@ static int estimate_common(const int64_t *vals, const int *when,
         if (vals[pos] != INT64_MIN)
             order[row[when[pos] + 1]++] = pos;
 
+    for (pos = 0; pos < total; ++pos)
+        weight[pos] = 1;
+
+    /* The first two rounds improve the satellites' own parts and weights. */
     for (round = 0; round < 3; ++round)
     {
         int64_t *spreads = sorted + 2 * n_sats;
@@ -3850,7 +3865,7 @@ static int estimate_common(const int64_t *vals, const int *when,
         for (ee = 0; ee < n_epochs; ++ee)
         {
             int count = (int)(row[ee + 1] - row[ee]), n_good = 0;
-            int64_t median, spread, limit;
+            int64_t median, spread, limit, sum_weights = 0;
             __int128 acc = 0;
 
             common[ee] = 0;
@@ -3864,17 +3879,19 @@ static int estimate_common(const int64_t *vals, const int *when,
                 sorted[ii] = llabs(sorted[ii] - median);
             qsort(sorted, (size_t)count, sizeof *sorted, compare_i64);
             spread = sorted[count / 2];
-            limit = 3 * spread + 10;
+            /* Noisy satellites do little harm, because of their weights. */
+            limit = 10 * spread + 10;
             for (ii = 0; ii < count; ++ii)
             {
                 pos = order[row[ee] + ii];
                 if (llabs(vals[pos] - own[pos] - median) > limit)
                     continue;
                 good[pos] = 1;
-                acc += vals[pos] - own[pos];
+                acc += (__int128)(vals[pos] - own[pos] - median) * weight[pos];
+                sum_weights += weight[pos];
                 n_good++;
             }
-            common[ee] = rnx_rdiv128(acc, n_good);
+            common[ee] = median + rnx_rdiv128(acc, sum_weights);
             spreads[rows++] = spread;
             used += (size_t)n_good;
         }
@@ -3883,16 +3900,17 @@ static int estimate_common(const int64_t *vals, const int *when,
         qsort(spreads, (size_t)rows, sizeof *spreads, compare_i64);
         *p_spread = spreads[rows / 2];
 
-        /* Average each satellite's own part over nearby epochs. */
+        /* Average each satellite's own part over nearby epochs, and then its
+         * distance from the mean without that part, which is not noise. */
         for (ss = 0; ss < n_sats; ++ss)
         {
-            size_t lo = first[ss], hi = first[ss];
-            int64_t acc = 0;
+            size_t end = first[ss + 1], lo = first[ss], hi = first[ss];
+            int64_t acc = 0, size = 0, usual = CLOCK_MAX_NOISE;
             int n_good = 0;
 
-            for (pos = first[ss]; pos < first[ss + 1]; ++pos)
+            for (pos = first[ss]; pos < end; ++pos)
             {
-                for (; hi < first[ss + 1] && when[hi] <= when[pos] + half; ++hi)
+                for (; hi < end && when[hi] <= when[pos] + half; ++hi)
                     if (good[hi])
                     {
                         acc += vals[hi] - common[when[hi]];
@@ -3906,6 +3924,46 @@ static int estimate_common(const int64_t *vals, const int *when,
                     }
                 own[pos] = n_good ? rnx_rdiv128(acc, n_good) : 0;
             }
+
+            n_good = 0;
+            for (pos = first[ss]; pos < end; ++pos)
+            {
+                if (!good[pos])
+                    continue;
+                away[pos] = llabs(vals[pos] - own[pos] - common[when[pos]]);
+                if (away[pos] > CLOCK_MAX_NOISE)
+                    away[pos] = CLOCK_MAX_NOISE;
+                size += away[pos];
+                n_good++;
+            }
+            /* Noise is in units of 1/16 from here on. */
+            usual = 16 * (n_good ? size : usual) / (n_good ? n_good : 1);
+
+            lo = hi = first[ss];
+            size = 0;
+            n_good = 0;
+            for (pos = first[ss]; pos < end; ++pos)
+            {
+                int64_t noise;
+
+                for (; hi < end && when[hi] <= when[pos] + half; ++hi)
+                    if (good[hi])
+                    {
+                        size += away[hi];
+                        n_good++;
+                    }
+                for (; when[lo] < when[pos] - half; ++lo)
+                    if (good[lo])
+                    {
+                        size -= away[lo];
+                        n_good--;
+                    }
+                /* The last two terms limit the weight of a satellite that is
+                 * near the mean by chance, or because the mean follows it. */
+                noise = (16 * size + CLOCK_NOISE_PRIOR * usual)
+                    / (n_good + CLOCK_NOISE_PRIOR) + usual / 10 + 8;
+                weight[pos] = ((int64_t)1 << 60) / (noise * noise);
+            }
         }
     }
 
@@ -3913,6 +3971,8 @@ done:
     free(row);
     free(order);
     free(own);
+    free(weight);
+    free(away);
     free(sorted);
     free(good);
     return rows > 0 ? (int)(used / (size_t)rows) : rows;

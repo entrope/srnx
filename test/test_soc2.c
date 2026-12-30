@@ -910,6 +910,53 @@ static void check_clock(void)
     free_rinex_data(&text);
 }
 
+/* Checks that noisy satellites do not spoil the clock for the others.  Three
+ * satellites have little noise in their phase, and five have much more. */
+static void check_weights(void)
+{
+    enum { WEIGHT_EPOCHS = 600, WEIGHT_SATS = 8, QUIET_SATS = 3 };
+    struct chunk_info chunks[64];
+    unsigned rng = 5, clock_rng = 6;
+    double clock = 0, bits;
+    unsigned char *buf;
+    size_t len, quiet = 0;
+    FILE *out = fopen(rnx_path, "w");
+    int ee, ss, n, ii;
+
+    if (!out)
+        BAIL_OUT("cannot write %s", rnx_path);
+    fprintf(out, "%-60s%s\n%-60s%s\n%-60s%s\n",
+        "     3.04           OBSERVATION DATA    G", "RINEX VERSION / TYPE",
+        "G    1 L1C", "SYS / # / OBS TYPES", "", "END OF HEADER");
+    for (ee = 0; ee < WEIGHT_EPOCHS; ++ee)
+    {
+        clock += 5.0 * noise(&clock_rng);
+        fprintf(out, "> 2020 07 07 00 %02d %10.7f  0 %2d\n",
+            ee / 60, (double)(ee % 60), WEIGHT_SATS);
+        for (ss = 0; ss < WEIGHT_SATS; ++ss)
+        {
+            double range = 1.1e8 + 1e6 * ss + (3000.0 - 700.0 * ss) * ee;
+            fprintf(out, "G%02d%14.3f\n", ss + 1, range + clock
+                + (ss < QUIET_SATS ? 0.002 : 0.050) * noise(&rng));
+        }
+    }
+    fclose(out);
+
+    convert("--chunk-digest=0 --file-digest=0", raw_path);
+    buf = read_file(raw_path, &len);
+    if (!buf)
+        BAIL_OUT("cannot read %s", raw_path);
+    n = list_chunks(buf, len, "SOC3", chunks, 64);
+    for (ii = 0; ii < n; ++ii)
+        if (atoi((const char *)buf + chunks[ii].payload + 1) <= QUIET_SATS)
+            quiet += chunks[ii].length;
+    bits = 8.0 * (double)quiet / (QUIET_SATS * WEIGHT_EPOCHS);
+    ok(n == WEIGHT_SATS && bits < 7.3,
+        "noisy satellites do not spoil the clock"
+        " (%.2f bits per value)", bits);
+    free(buf);
+}
+
 /* Checks that \a raw_path loads like \a text after its SDIR offset is
  * removed, so that the reader has to search for each satellite. */
 static void check_without_sdir(const struct rinex_data *text, const char *what)
@@ -1028,6 +1075,7 @@ int main(void)
     check_soc3();
     check_long();
     check_clock();
+    check_weights();
 
     free_rinex_data(&text);
     remove(rnx_path);

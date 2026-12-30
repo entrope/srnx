@@ -408,8 +408,15 @@ only needs to follow the unpredictable part of the clock.
    satellites, leaving out those far from the median, such as after a
    cycle slip.
 1. Average each satellite's differences from that mean over several
-   minutes, subtract this from its third differences, and repeat the
-   previous step.
+   minutes, and subtract this from its third differences.
+   Then average the sizes of what remains, to estimate the satellite's noise
+   at that time.
+   Measured before subtracting, this would include the satellite's own smooth
+   changes, which are not noise.
+1. Repeat the previous two steps at least once more, and then the first of
+   them, now weighting each satellite by the inverse square of its noise.
+   Satellites near the horizon are much noisier than others, so this gives a
+   better estimate than equal weights.
 1. Sum the results three times, to undo the differences.
 1. Round the column to a step (its scale) that is small beside the noise
    of one satellite's phase.
