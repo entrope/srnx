@@ -155,6 +155,48 @@ static void test_intervals(void)
     remove("test_tans.rnx");
 }
 
+/** Checks that outliers do not spoil the choice of blocks for the values around
+ * them, and that quick estimates are close to the size of the chosen blocks. */
+static void check_plan(void)
+{
+    enum { COUNT = 4096, SPACING = 256 };
+    static int32_t costs[RNX_TANS_TOKENS * RNX_TANS_TABLES];
+    static struct tans_choice choices[COUNT / TANS_GRID + 1];
+    static uint64_t uu[COUNT];
+    static int64_t vals[COUNT];
+    int64_t plain, spiky, more = 0;
+    uint64_t rng = 1;
+    double ratio;
+    int ii, jj, round;
+
+    tans_costs(costs, rnx_tans_freq, RNX_TANS_TABLES);
+    for (ii = 0; ii < COUNT; ++ii)
+    {
+        /* Sums of a few random numbers are more like noise than one is. */
+        for (jj = 0; jj < 6; ++jj)
+        {
+            rng = rng * 6364136223846793005u + 1442695040888963407u;
+            vals[ii] += (int64_t)(rng >> 54) - 512;
+        }
+    }
+    for (round = 0; round < 2; ++round)
+    {
+        for (ii = 0; ii < COUNT; ++ii)
+            uu[ii] = ((uint64_t)vals[ii] << 1) ^ (uint64_t)(vals[ii] >> 63);
+        spiky = tans_plan(uu, COUNT, costs, RNX_TANS_TABLES, choices);
+        ratio = (double)tans_estimate(vals, COUNT) / (double)spiky;
+        ok(ratio > 0.95 && ratio < 1.1, "%s outliers, the estimate is close (%.3f)",
+            round ? "with" : "without", ratio);
+        if (round)
+            break;
+        plain = spiky;
+        for (ii = SPACING / 2; ii < COUNT; ii += SPACING)
+            vals[ii] += (int64_t)1 << 36;
+    }
+    more = (spiky - plain) / 256 / (COUNT / SPACING);
+    ok(more > 0 && more < 64, "an outlier costs few bits (%d)", (int)more);
+}
+
 int main(void)
 {
     static uint16_t rows[RNX_TANS_TABLES + 1][RNX_TANS_TOKENS];
@@ -174,6 +216,7 @@ int main(void)
     ok(costs[0] == 256 && costs[1] == 2304 && costs[2] == 378
         && costs[3] == 1 && costs[4] == 724 && costs[5] > 1000000,
         "costs of tokens");
+    check_plan();
 
     remove(srnx_path);
     ok(run(RNX2SRNX_PATH " " FIXTURE_PATH " test_tans.srnx >/dev/null") == 0,

@@ -923,9 +923,15 @@ Recommended encoding procedure for each satellite:
      The G1/G2 frequency ratio is 9/7 for every channel.
 1. Select the delta order, for example by estimating the size of the result
    for each one.
+   A good estimate is the entropy of a geometric distribution with the mean
+   of each few dozen values, but limited where a few outliers raise the mean.
 1. To find a filter, fit the weights to the differences by least squares,
-   leaving out any that are much larger than the median.
-   The best delta order with a filter is often one lower than without.
+   leaving out any that are much larger than most.
+   Parts with less noise should count for more, because the size depends on
+   the ratio of a residual to the noise near it.
+   The best delta order with a filter is often lower than without.
+   Estimates are not exact, so choose the blocks (below) for the best few
+   combinations, and keep the smallest.
 1. Choose the blocks, with the shift and token table of each.
    Greedy selection is suboptimal, but dynamic programming finds the
    sequence of blocks with the smallest total cost.
@@ -934,7 +940,10 @@ Recommended encoding procedure for each satellite:
    pass.)
    The cost of a token with `f` of a table's 512 states is about
    `9 - log2(f)` bits.
-   The shifts worth trying are those that leave a mean `v` of about 2 to 16.
+   The shifts worth trying are those that leave a median `v` of 1 to 5 bits
+   in some part of the column.
+   Do not rule out a shift because of the mean of a block, which one outlier
+   can make very large.
    `rnx2srnx` uses integers for these costs, so that every build writes the
    same file.
 

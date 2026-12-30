@@ -66,4 +66,10 @@ void tans_costs(int32_t *costs, const uint16_t (*freq)[RNX_TANS_TOKENS],
 int64_t tans_plan(const uint64_t *uu, int count, const int32_t *costs,
     int n_tables, struct tans_choice *choices);
 
+/** Quickly estimates the size of the \a count values \a vals[] in blocks, in
+ * 256ths of a bit, without choosing any.  This assumes that each run of 56
+ * values has a geometric distribution (in ZigZag form), except that a few
+ * outliers do not make it look much larger. */
+uint64_t tans_estimate(const int64_t *vals, int count);
+
 #endif /* !defined(TANS_PLAN_H_2f0c7be1_4b0e_4c55_9d6e_7a1f3c5e8d20) */

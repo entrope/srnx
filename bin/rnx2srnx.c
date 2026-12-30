@@ -70,6 +70,21 @@ static int g_file_digest_id  = 2;    /* CRC32C */
 /* Upper bound on SLEB128-run length considered by dp_core (--max-sleb-run). */
 static int g_max_sleb_run = 16;
 
+/* Which chunks to write observations in.  SOC3 needs SRNX 2.0, so files that
+ * have to be version 1.x get SOC2 instead.  rnx2srnx_search does not model
+ * SOC3. */
+static enum
+{
+    FORMAT_SOC3, /* and RCLK */
+    FORMAT_SOC2, /* --soc2 */
+    FORMAT_SOCD  /* --socd */
+} g_format =
+#if defined(RNX2SRNX_SEARCH)
+    FORMAT_SOC2;
+#else
+    FORMAT_SOC3;
+#endif
+
 /* ---- LEB128 length helpers (shared) ---- */
 
 static int uleb128_len(uint64_t val)
@@ -683,8 +698,8 @@ static int g_order_search = ORDER_GUESS;
  * (--order-margin=<percent>); negative ("off") means always try it. */
 static double g_order_margin = 0.05;
 
-/* SOC2 coding with and without a predictor are both coded in full unless
- * one's estimate beats the other's by more than this fraction
+/* SOC2 or SOC3 coding with and without a predictor are both coded in full
+ * unless one's estimate beats the other's by more than this fraction
  * (--pred-margin=<percent>); negative ("off") means always code both. */
 static double g_pred_margin = 0.05;
 
@@ -1223,13 +1238,202 @@ static size_t soc2_marker_bytes(const int64_t *seq, const int64_t *obs,
     return bytes;
 }
 
-/** Cheap estimate, in bytes, of SOC2 packed data for \a seq[]: the
- * residual bit lengths at the guessed delta order, plus marker blocks.
- * \a coded and \a delta_matrix are scratch arrays with room for \a count
- * and 8 * \a count entries. */
-static double soc2_estimate(int64_t *coded, int64_t *delta_matrix,
+/* Shortest sequence worth a filter. */
+#define SOC3_FILTER_MIN_COUNT 32
+
+/* Values that count alike when fitting a filter. */
+#define SOC3_FILTER_PART 56
+
+/** A way to code values in SOC3: a delta order, and perhaps a filter. */
+struct soc3_form
+{
+    int order, filtered;
+    struct rnx_filter filter; /* if filtered */
+    uint64_t bits;            /* estimated size, in 256ths of a bit */
+};
+
+/* Most forms that soc3_find_forms() finds. */
+#define SOC3_MAX_FORMS 16
+
+/** Determinant of the matrix with rows \a aa, \a bb and \a cc. */
+static __int128 det3(const int64_t aa[3], const int64_t bb[3], const int64_t cc[3])
+{
+    return aa[0] * ((__int128)bb[1] * cc[2] - (__int128)bb[2] * cc[1])
+        - aa[1] * ((__int128)bb[0] * cc[2] - (__int128)bb[2] * cc[0])
+        + aa[2] * ((__int128)bb[0] * cc[1] - (__int128)bb[1] * cc[0]);
+}
+
+/** Fits \a filter to the \a count values of \a vals[] by least squares.  A
+ * value's size in bits depends on the ratio of its error to the usual one
+ * near it, so parts with less noise count for more.
+ * This uses only integers so that every build writes the same file.
+ * Returns zero if there is no useful filter. */
+static int soc3_fit_filter(struct rnx_filter *filter, const int64_t *vals, int count)
+{
+    /* Sums of products of each value and the three before it. */
+    __int128 total[4][4] = { { 0 } }, top = 0, det;
+    int64_t past[4] = { 0 }, row[3][3], rhs[3], limit;
+    int hist[65] = { 0 }, ii, jj, kk, below, shift;
+
+    memset(filter, 0, sizeof *filter);
+
+    /* Ignore values that are much larger than nine tenths of them, such as
+     * those from cycle slips. */
+    for (ii = 0; ii < count; ++ii)
+    {
+        uint64_t mag = vals[ii] < 0 ? -(uint64_t)vals[ii] : (uint64_t)vals[ii];
+        hist[mag ? 64 - __builtin_clzll(mag) : 0]++;
+    }
+    for (ii = 0, below = hist[0]; (int64_t)below * 10 < (int64_t)count * 9; )
+        below += hist[++ii];
+    if (ii == 0 || ii + 2 > RNX_FILTER_MAX_BITS)
+        return 0;
+    filter->bits = ii + 2;
+    limit = (int64_t)1 << filter->bits;
+
+    for (ii = 0; ii < count; )
+    {
+        __int128 sums[4][4] = { { 0 } };
+        int end = count - ii < SOC3_FILTER_PART ? count : ii + SOC3_FILTER_PART;
+        int len = end - ii;
+
+        for (; ii < end; ++ii)
+        {
+            past[3] = past[2];
+            past[2] = past[1];
+            past[1] = past[0];
+            past[0] = vals[ii] < limit && vals[ii] > -limit ? vals[ii] : 0;
+            for (jj = 0; jj < 4; ++jj)
+                for (kk = jj; kk < 4; ++kk)
+                    sums[jj][kk] += (__int128)past[jj] * past[kk];
+        }
+        /* Weight this by about the inverse of its mean square, in units of
+         * 2^-20.  (Products have at most 86 bits, so this cannot overflow.) */
+        for (jj = 0; jj < 4; ++jj)
+            for (kk = jj; kk < 4; ++kk)
+                total[jj][kk] += sums[jj][kk] * (len << 20) / (sums[0][0] + len / 10 + 1);
+    }
+
+    /* Scale these so that det3() cannot overflow, and add a tiny ridge. */
+    for (ii = 1; ii < 4; ++ii)
+        if (total[ii][ii] > top)
+            top = total[ii][ii];
+    for (shift = 0; top >> shift >= (__int128)1 << 36; )
+        shift++;
+    for (ii = 0; ii < 3; ++ii)
+    {
+        rhs[ii] = (int64_t)(total[0][ii + 1] >> shift);
+        for (jj = 0; jj < 3; ++jj)
+            row[ii][jj] = (int64_t)((ii < jj ? total[ii + 1][jj + 1]
+                : total[jj + 1][ii + 1]) >> shift);
+        row[ii][ii] += (int64_t)(top >> shift >> 20) + 1;
+        if (llabs(rhs[ii]) > (int64_t)1 << 38)
+            return 0;
+    }
+
+    /* Solve the normal equations by Cramer's rule. */
+    det = det3(row[0], row[1], row[2]);
+    if (det <= 0)
+        return 0;
+    for (ii = 0; ii < 3; ++ii)
+    {
+        /* The matrix is symmetric, so its rows serve as its columns. */
+        __int128 num = 64 * det3(ii == 0 ? rhs : row[0], ii == 1 ? rhs : row[1],
+            ii == 2 ? rhs : row[2]);
+        __int128 mag = ((num < 0 ? -num : num) + det / 2) / det;
+        if (mag > RNX_FILTER_MAX_WEIGHT)
+            return 0;
+        filter->weight[ii] = num < 0 ? -(int64_t)mag : (int64_t)mag;
+    }
+    return filter->weight[0] || filter->weight[1] || filter->weight[2];
+}
+
+/** Bytes of the fields of \a filter. */
+static int soc3_filter_bytes(const struct rnx_filter *filter)
+{
+    return sleb128_len(filter->weight[0]) + sleb128_len(filter->weight[1])
+        + sleb128_len(filter->weight[2]) + uleb128_len((uint64_t)filter->bits);
+}
+
+/** Fills \a out[] with what \a form leaves to code of the \a count values
+ * whose delta matrix is \a delta_matrix. */
+static void soc3_apply_form(int64_t *out, const struct soc3_form *form,
+    const int64_t *delta_matrix, int count)
+{
+    const int64_t *vals = delta_matrix + (size_t)form->order * count;
+    struct rnx_filter filter = form->filter;
+    int ii;
+
+    if (!form->filtered)
+    {
+        memcpy(out, vals, (size_t)count * sizeof *out);
+        return;
+    }
+    for (ii = 0; ii < count; ++ii)
+    {
+        out[ii] = (int64_t)((uint64_t)vals[ii]
+            - (uint64_t)rnx_filter_predict(&filter));
+        rnx_filter_update(&filter, vals[ii]);
+    }
+}
+
+/** Finds likely forms for the \a count (at least 1) values whose delta
+ * matrix is \a delta_matrix: each useful delta order, without and with a
+ * filter, by increasing estimated size.  \a work[] is a scratch array with
+ * \a count entries.  Returns the number of forms. */
+static int soc3_find_forms(struct soc3_form forms[SOC3_MAX_FORMS],
+    const int64_t *delta_matrix, int count, int64_t *work)
+{
+    uint64_t least = UINT64_MAX;
+    int n_forms = 0, best = 0, ord, ii;
+
+    for (ord = 0; ord <= 7 && ord < count && ord <= best + 2; ++ord)
+    {
+        struct soc3_form *form = &forms[n_forms++];
+        memset(form, 0, sizeof *form);
+        form->order = ord;
+        form->bits = tans_estimate(delta_matrix + (size_t)ord * count, count);
+        if (form->bits < forms[best].bits)
+            best = ord;
+    }
+
+    /* The best order with a filter is often lower than without. */
+    for (ord = best; ord >= 0 && count >= SOC3_FILTER_MIN_COUNT; --ord)
+    {
+        struct soc3_form *form = &forms[n_forms];
+        form->order = ord;
+        form->filtered = 1;
+        if (!soc3_fit_filter(&form->filter, delta_matrix + (size_t)ord * count, count))
+            break;
+        soc3_apply_form(work, form, delta_matrix, count);
+        form->bits = tans_estimate(work, count)
+            + 8 * 256 * (uint64_t)soc3_filter_bytes(&form->filter);
+        n_forms++;
+        if (form->bits >= least)
+            break;
+        least = form->bits;
+    }
+
+    for (ii = 1; ii < n_forms; ++ii)
+    {
+        struct soc3_form form = forms[ii];
+        int jj;
+        for (jj = ii; jj > 0 && form.bits < forms[jj - 1].bits; --jj)
+            forms[jj] = forms[jj - 1];
+        forms[jj] = form;
+    }
+    return n_forms;
+}
+
+/** Cheap estimate, in bytes, of packed data for \a seq[]: the residuals at
+ * the best delta order (and for SOC3, perhaps with a filter), plus absent and
+ * unpredicted values.
+ * \a coded, \a delta_matrix and \a work are scratch arrays with room for
+ * \a count, 8 * \a count and \a count entries; \a work is only for SOC3. */
+static double soc2_estimate(int64_t *coded, int64_t *delta_matrix, int64_t *work,
     const int64_t *seq, const int64_t *obs, int count, int64_t scale)
 {
+    double markers = (double)soc2_marker_bytes(seq, obs, count, scale);
     uint64_t est[8];
     int ii, n_coded = 0;
 
@@ -1237,10 +1441,16 @@ static double soc2_estimate(int64_t *coded, int64_t *delta_matrix,
         if (seq[ii] > SOC2_UNPRED)
             coded[n_coded++] = seq[ii];
     if (n_coded == 0)
-        return (double)soc2_marker_bytes(seq, obs, count, scale);
+        return markers;
     compute_delta_matrix(delta_matrix, coded, n_coded);
+    if (g_format == FORMAT_SOC3)
+    {
+        struct soc3_form forms[SOC3_MAX_FORMS];
+        soc3_find_forms(forms, delta_matrix, n_coded, work);
+        return (double)forms[0].bits / 2048 + markers;
+    }
     ii = rice_order_guess(delta_matrix, n_coded, est);
-    return est[ii] / 8.0 + (double)soc2_marker_bytes(seq, obs, count, scale);
+    return est[ii] / 8.0 + markers;
 }
 
 /** The scale for SOC2 coding of \a obs[]: the greatest common divisor of
@@ -1349,7 +1559,7 @@ static void soc3_steps(int64_t *steps, const int64_t *obs, int count,
 
 /** Estimated bytes for observation \a jj of \a sv at \a scale with predictor
  * \a pred, including the predictor's fields.  \a work is a scratch array
- * with room for 11 * sv->obs_used entries. */
+ * with room for 12 * sv->obs_used entries. */
 static double soc2_signal_bytes(int64_t *work, const struct rinex_data *data,
     const struct rinex_satellite_data *sv, int jj,
     const struct rnx_rational *scale, const struct soc2_pred *pred,
@@ -1372,7 +1582,8 @@ static double soc2_signal_bytes(int64_t *work, const struct rinex_data *data,
     if (pred->kind != SRNX_PRED_NONE && pred->kind != SRNX_PRED_CLOCK)
         ref_vals = data->obs + sv->start[pred->ref];
     soc2_build_seq(seq, obs, count, whole, &calc, ref_vals, t7);
-    return soc2_estimate(coded, steps + count, seq, obs, count, whole)
+    return soc2_estimate(coded, steps + count, steps + 9 * (size_t)count, seq, obs,
+        count, whole)
         + soc2_pred_bytes(pred);
 }
 
@@ -1519,7 +1730,7 @@ static int soc2_plan_same_type(const struct rinex_data *data,
     struct soc2_plan *trial;
     int first, jj, kk;
 
-    work = malloc(11 * (size_t)sv->obs_used * sizeof *work);
+    work = malloc(12 * (size_t)sv->obs_used * sizeof *work);
     trial = malloc(n_obs * sizeof *trial);
     if (!work || !trial)
     {
@@ -1574,12 +1785,12 @@ static int soc2_plan_same_type(const struct rinex_data *data,
  * (satellite epoch times in ticks from rnx_epoch_ticks(), picoseconds if
  * \a epo2 and otherwise 1e-7 s; obs_used entries) and \a plans[]
  * (p_sys->n_obs entries).  \a glo_chan_tab is from soc2_parse_glo_chan().
- * Scales may be fractions, as in SOC3, if \a fractions is nonzero.
+ * Scales may be fractions only for SOC3.
  * Returns 0, or -1 if out of memory. */
 static int soc2_plan_sv(const struct rinex_data *data,
     const struct rinex_satellite_data *sv,
     const struct rinex_system_data *p_sys, const signed char glo_chan_tab[100],
-    int epo2, int fractions, int64_t *t7, struct soc2_plan *plans)
+    int epo2, int64_t *t7, struct soc2_plan *plans)
 {
     int64_t ticks = epo2 ? RNX_TICKS_PER_SEC_E12 : RNX_TICKS_PER_SEC_E7;
     __int128 t0_ps = data->epoch_used ? rnx_epoch_time_ps(&data->epoch[0]) : 0;
@@ -1661,7 +1872,7 @@ static int soc2_plan_sv(const struct rinex_data *data,
         plans[jj].scale = (struct rnx_rational){ 1, 1, 0 };
         if (sv->start[jj] < 0)
             continue;
-        if (fractions)
+        if (g_format == FORMAT_SOC3)
             soc3_find_scale(data->obs + sv->start[jj], count, &plans[jj].scale);
         else
             plans[jj].scale.num = soc2_scale(data->obs + sv->start[jj], count);
@@ -1886,15 +2097,6 @@ static const char *load_epochs(struct input_file *in, int old_restarts,
 
 /* Output filename for cleanup on fatal error. */
 static const char *g_output_name;
-
-/* Which chunks to write observations in.  SOC3 needs SRNX 2.0, so files that
- * have to be version 1.x get SOC2 instead. */
-static enum
-{
-    FORMAT_SOC3, /* and RCLK */
-    FORMAT_SOC2, /* --soc2 */
-    FORMAT_SOCD  /* --socd */
-} g_format = FORMAT_SOC3;
 
 #if !defined(RNX2SRNX_ENCODER)
 /* Nonzero (--recompress) to re-encode SRNX input even if it is already
@@ -2182,7 +2384,7 @@ struct rnx2srnx_scratch
     uint32_t *rice_q;        /**< (RNX_RICE_MAX_R + 1) * (cap + 1) : SOC2 prefix sums of q+1 per Rice parameter */
     uint64_t *usum;          /**< cap + 1 : SOC2 prefix sums of capped zigzag values */
     int64_t *seq;            /**< 2 * cap : SOC2 candidate value sequences */
-    int64_t *filtered;       /**< 2 * cap : SOC2 filtered deltas */
+    int64_t *filtered;       /**< cap : values as SOC3 codes them */
 };
 
 static void scratch_init(struct rnx2srnx_scratch *s)
@@ -2240,7 +2442,7 @@ static void scratch_reserve(struct rnx2srnx_scratch *s, size_t need)
     s->usum           = xrealloc(s->usum,       (cap + 1) * sizeof *s->usum);
     s->seq            = xrealloc(s->seq,          2 * cap * sizeof *s->seq);
     if (g_format == FORMAT_SOC3)
-        s->filtered   = xrealloc(s->filtered,     2 * cap * sizeof *s->filtered);
+        s->filtered   = xrealloc(s->filtered,         cap * sizeof *s->filtered);
     s->cap = cap;
 }
 
@@ -2943,161 +3145,30 @@ static void emit_rice_blocks(struct wbuf *packed, const int64_t *ord_vals,
     }
 }
 
-/* Shortest sequence worth a filter. */
-#define SOC3_FILTER_MIN_COUNT 32
-
-/** Bit length of \a val in ZigZag form. */
-static int zigzag_bits(int64_t val)
-{
-    uint64_t uu = ((uint64_t)val << 1) ^ (uint64_t)(val >> 63);
-    return uu ? 64 - __builtin_clzll(uu) : 0;
-}
-
-/** Determinant of the matrix with rows \a aa, \a bb and \a cc. */
-static __int128 det3(const int64_t aa[3], const int64_t bb[3], const int64_t cc[3])
-{
-    return aa[0] * ((__int128)bb[1] * cc[2] - (__int128)bb[2] * cc[1])
-        - aa[1] * ((__int128)bb[0] * cc[2] - (__int128)bb[2] * cc[0])
-        + aa[2] * ((__int128)bb[0] * cc[1] - (__int128)bb[1] * cc[0]);
-}
-
-/** Fits \a filter to the \a count values of \a vals[] by least squares.
- * This uses only integers so that every build writes the same file.
- * Returns zero if there is no useful filter. */
-static int soc3_fit_filter(struct rnx_filter *filter, const int64_t *vals, int count)
-{
-    int hist[65] = { 0 }, ii, jj, below, shift;
-    int64_t sum[4] = { 0 }, past[3] = { 0 }, row[3][3], rhs[3], limit;
-    __int128 det;
-
-    memset(filter, 0, sizeof *filter);
-
-    /* Ignore values that are much larger than the median, such as those
-     * from cycle slips. */
-    for (ii = 0; ii < count; ++ii)
-        hist[zigzag_bits(vals[ii])]++;
-    for (ii = 0, below = hist[0]; below <= count / 2; )
-        below += hist[++ii];
-    filter->bits = ii + 4 < RNX_FILTER_MAX_BITS ? ii + 4 : RNX_FILTER_MAX_BITS;
-    limit = (int64_t)1 << filter->bits;
-
-    /* Autocorrelations, scaled so that det3() cannot overflow. */
-    shift = filter->bits > 16 ? filter->bits - 16 : 0;
-    for (ii = 0; ii < count; ++ii)
-    {
-        int64_t val = vals[ii] < limit && vals[ii] > -limit ? vals[ii] >> shift : 0;
-        sum[0] += val * val;
-        sum[1] += val * past[0];
-        sum[2] += val * past[1];
-        sum[3] += val * past[2];
-        past[2] = past[1];
-        past[1] = past[0];
-        past[0] = val;
-    }
-    for (shift = 0; sum[0] >> shift >= (int64_t)1 << 36; )
-        shift++;
-    for (ii = 0; ii < 4; ++ii)
-        sum[ii] >>= shift;
-    sum[0] += (sum[0] >> 20) + 1;
-
-    /* Solve the normal equations by Cramer's rule. */
-    for (ii = 0; ii < 3; ++ii)
-    {
-        rhs[ii] = sum[ii + 1];
-        for (jj = 0; jj < 3; ++jj)
-            row[ii][jj] = sum[abs(ii - jj)];
-    }
-    det = det3(row[0], row[1], row[2]);
-    if (det <= 0)
-        return 0;
-    for (ii = 0; ii < 3; ++ii)
-    {
-        /* The matrix is symmetric, so its rows serve as its columns. */
-        __int128 num = 64 * det3(ii == 0 ? rhs : row[0], ii == 1 ? rhs : row[1],
-            ii == 2 ? rhs : row[2]);
-        __int128 mag = ((num < 0 ? -num : num) + det / 2) / det;
-        if (mag > RNX_FILTER_MAX_WEIGHT)
-            return 0;
-        filter->weight[ii] = num < 0 ? -(int64_t)mag : (int64_t)mag;
-    }
-    return filter->weight[0] || filter->weight[1] || filter->weight[2];
-}
-
-/** Looks for a filter that shrinks the \a count values whose delta matrix is
- * in \a scratch.  \a cost is their size with delta order \a *p_order and no
- * filter.  Considers that order and those next to it, and codes only the one
- * with the smallest estimate.
- * If one is smaller, returns nonzero and updates \a *p_order, \a filter and
- * \a *p_vals (filtered deltas). */
-static int soc3_try_filter(struct rnx2srnx_scratch *scratch, int count,
-    int64_t cost, int *p_order, struct rnx_filter *filter,
-    const int64_t **p_vals)
-{
-    struct rice_scratch rs = enc_rice_scratch(scratch);
-    int64_t *cand = scratch->filtered, *best = cand + scratch->cap, *tmp;
-    uint64_t best_bits = 0, bits;
-    int64_t new_cost;
-    int ord, best_order = -1, ii;
-
-    if (count < SOC3_FILTER_MIN_COUNT)
-        return 0;
-
-    for (ii = 0; ii < count; ++ii)
-        best_bits += zigzag_bits((*p_vals)[ii]);
-    for (ord = *p_order > 0 ? *p_order - 1 : 0; ord <= *p_order + 1 && ord <= 7; ++ord)
-    {
-        const int64_t *vals = scratch->delta_matrix + (size_t)ord * count;
-        struct rnx_filter fit;
-
-        if (!soc3_fit_filter(&fit, vals, count))
-            continue;
-        for (ii = 0, bits = 0; ii < count; ++ii)
-        {
-            cand[ii] = (int64_t)((uint64_t)vals[ii]
-                - (uint64_t)rnx_filter_predict(&fit));
-            rnx_filter_update(&fit, vals[ii]);
-            bits += zigzag_bits(cand[ii]);
-        }
-        if (bits < best_bits)
-        {
-            best_bits = bits;
-            best_order = ord;
-            *filter = fit;
-            tmp = best;
-            best = cand;
-            cand = tmp;
-        }
-    }
-    if (best_order < 0)
-        return 0;
-
-    new_cost = rice_dp(&rs, best, count, rnx_rice_block_sizes,
-        RNX_N_BLOCK_SIZES, scratch->choices_a) + uleb128_len(filter->bits);
-    for (ii = 0; ii < 3; ++ii)
-        new_cost += sleb128_len(filter->weight[ii]);
-    if (new_cost >= cost)
-        return 0;
-    *p_order = best_order;
-    *p_vals = best;
-    return 1;
-}
-
 /* ---- SOC3 tokens ----
  *
  * See RNX_TANS_LOG and so on in rnx_priv.h.
  */
 
-/** Appends to \a out the \a count values \a vals[], which are last-level
- * deltas (or, with a filter, its residuals), as blocks and then tokens. */
-static void encode_tans(struct wbuf *out, const int64_t *vals, int count)
+/** Returns the costs of tokens with the format's tables, for tans_plan(). */
+static const int32_t *soc3_costs(void)
+{
+    static int32_t costs[RNX_TANS_TOKENS * RNX_TANS_TABLES];
+
+    if (!costs[0])
+        tans_costs(costs, rnx_tans_freq, RNX_TANS_TABLES);
+    return costs;
+}
+
+/** Appends to \a out the \a count ZigZag values \a uu[], which are last-level
+ * deltas (or, with a filter, its residuals), as the blocks that tans_plan()
+ * chose in \a choices[], and then tokens. */
+static void encode_tans(struct wbuf *out, const uint64_t *uu, int count,
+    const struct tans_choice *choices)
 {
     /* For each table and token, the state that leads to each state. */
     static uint16_t (*states)[RNX_TANS_TOKENS][RNX_TANS_SIZE];
-    static int32_t costs[RNX_TANS_TOKENS * RNX_TANS_TABLES];
     const uint32_t (*tables)[RNX_TANS_SIZE] = rnx_tans_tables();
-    struct tans_choice *choices = xrealloc(NULL,
-        ((size_t)count / TANS_GRID + 1) * sizeof *choices);
-    uint64_t *uu = xrealloc(NULL, ((size_t)count + 1) * sizeof *uu);
     uint32_t *bits = xrealloc(NULL, ((size_t)count + 1) * sizeof *bits);
     unsigned char *tokens = xrealloc(NULL, (size_t)count + 1);
     unsigned char *table = xrealloc(NULL, (size_t)count + 1);
@@ -3110,7 +3181,6 @@ static void encode_tans(struct wbuf *out, const int64_t *vals, int count)
     if (!states)
     {
         states = xrealloc(NULL, RNX_TANS_TABLES * sizeof *states);
-        tans_costs(costs, rnx_tans_freq, RNX_TANS_TABLES);
         for (ii = 0; ii < RNX_TANS_TABLES; ++ii)
         {
             for (jj = 0; jj < RNX_TANS_SIZE; ++jj)
@@ -3122,11 +3192,6 @@ static void encode_tans(struct wbuf *out, const int64_t *vals, int count)
             }
         }
     }
-
-    for (ii = 0; ii < count; ++ii)
-        uu[ii] = ((uint64_t)vals[ii] << 1) ^ (uint64_t)(vals[ii] >> 63);
-    if (count > 0 && tans_plan(uu, count, costs, RNX_TANS_TABLES, choices) < 0)
-        fail_and_exit("Out of memory");
 
     /* Block headers, low bits and escapes. */
     wbuf_init(&blocks);
@@ -3184,8 +3249,6 @@ static void encode_tans(struct wbuf *out, const int64_t *vals, int count)
     if (n_bits > 0)
         wbuf_byte(out, (unsigned char)acc);
 
-    free(choices);
-    free(uu);
     free(bits);
     free(tokens);
     free(table);
@@ -3262,6 +3325,72 @@ static void encode_soc2_packed(struct wbuf *out, struct rnx2srnx_scratch *scratc
     wbuf_free(&packed);
 }
 
+/* Forms whose estimate is larger than the best one's by more than this
+ * fraction (1 / SOC3_FORM_MARGIN) are not tried, nor more than this many. */
+#define SOC3_FORM_MARGIN 50
+#define SOC3_FORM_TRIES 4
+
+/** How to code some values: the form, what it leaves of them in ZigZag
+ * form, and the blocks for those. */
+struct soc3_plan
+{
+    struct soc3_form form;
+    uint64_t *uu;
+    struct tans_choice *choices;
+};
+
+/** Finds the smallest way to code the \a count values \a coded[], by planning
+ * blocks for the forms with the smallest estimates.  The caller must free the
+ * arrays of \a plan. */
+static void soc3_plan(struct soc3_plan *plan, struct rnx2srnx_scratch *scratch,
+    const int64_t *coded, int count)
+{
+    struct soc3_form forms[SOC3_MAX_FORMS];
+    const size_t n_uu = (size_t)count + 1, n_choices = (size_t)count / TANS_GRID + 1;
+    struct tans_choice *choices;
+    uint64_t *uu;
+    int64_t best = INT64_MAX;
+    int n_forms, ii, jj;
+
+    memset(plan, 0, sizeof *plan);
+    if (count == 0)
+        return;
+    plan->uu = xrealloc(NULL, n_uu * sizeof *uu);
+    plan->choices = xrealloc(NULL, n_choices * sizeof *choices);
+    uu = xrealloc(NULL, n_uu * sizeof *uu);
+    choices = xrealloc(NULL, n_choices * sizeof *choices);
+
+    compute_delta_matrix(scratch->delta_matrix, coded, count);
+    n_forms = soc3_find_forms(forms, scratch->delta_matrix, count, scratch->filtered);
+    for (ii = 0; ii < n_forms && ii < SOC3_FORM_TRIES
+        && forms[ii].bits <= forms[0].bits + forms[0].bits / SOC3_FORM_MARGIN; ++ii)
+    {
+        int64_t *vals = scratch->filtered, cost;
+
+        soc3_apply_form(vals, &forms[ii], scratch->delta_matrix, count);
+        for (jj = 0; jj < count; ++jj)
+            uu[jj] = ((uint64_t)vals[jj] << 1) ^ (uint64_t)(vals[jj] >> 63);
+        cost = tans_plan(uu, count, soc3_costs(), RNX_TANS_TABLES, choices);
+        if (cost < 0)
+            fail_and_exit("Out of memory");
+        if (forms[ii].filtered)
+            cost += 8 * 256 * soc3_filter_bytes(&forms[ii].filter);
+        if (cost < best)
+        {
+            uint64_t *old_uu = plan->uu;
+            struct tans_choice *old_choices = plan->choices;
+            best = cost;
+            plan->form = forms[ii];
+            plan->uu = uu;
+            plan->choices = choices;
+            uu = old_uu;
+            choices = old_choices;
+        }
+    }
+    free(uu);
+    free(choices);
+}
+
 /** Encode SOC3 packed values for \a seq[] (residuals or SOC2_ABSENT /
  * SOC2_UNPRED markers) into \a out.  \a obs[] supplies unpredicted values,
  * already reduced to \a scale, if \a predicted says there is a predictor.
@@ -3271,12 +3400,10 @@ static void encode_soc3_packed(struct wbuf *out, struct rnx2srnx_scratch *scratc
     const struct rnx_rational *scale, int predicted)
 {
     struct wbuf gaps, unpred;
-    struct block_choice *choices;
-    const int64_t *vals = NULL;
-    struct rnx_filter filter;
-    int64_t *coded = scratch->present_scaled, cost, last = 0;
+    struct soc3_plan plan;
+    int64_t *coded = scratch->present_scaled, last = 0;
     int ii, jj, n_coded = 0, n_gaps = 0, n_unpred = 0, gap_end = 0;
-    int order = 0, filtered = 0, scaled = scale->num != 1 || scale->den != 1;
+    int scaled = scale->num != 1 || scale->den != 1;
 
     wbuf_init(&gaps);
     wbuf_init(&unpred);
@@ -3302,28 +3429,20 @@ static void encode_soc3_packed(struct wbuf *out, struct rnx2srnx_scratch *scratc
             coded[n_coded++] = seq[ii];
     }
 
-    if (n_coded > 0)
-    {
-        compute_delta_matrix(scratch->delta_matrix, coded, n_coded);
-        order = select_delta_order_rice(scratch, scratch->delta_matrix,
-            n_coded, &choices, &cost);
-        vals = scratch->delta_matrix + (size_t)order * n_coded;
-        filtered = soc3_try_filter(scratch, n_coded, cost, &order, &filter,
-            &vals);
-    }
+    soc3_plan(&plan, scratch, coded, n_coded);
 
-    wbuf_uleb128(out, (uint64_t)(order | (scaled ? SOC3_SCHEMA_SCALE : 0)
-        | (filtered ? SOC3_SCHEMA_FILTER : 0)));
+    wbuf_uleb128(out, (uint64_t)(plan.form.order | (scaled ? SOC3_SCHEMA_SCALE : 0)
+        | (plan.form.filtered ? SOC3_SCHEMA_FILTER : 0)));
     if (scaled)
     {
         wbuf_uleb128(out, (uint64_t)scale->num);
         wbuf_uleb128(out, (uint64_t)scale->den << 1 | scale->even);
     }
-    if (filtered)
+    if (plan.form.filtered)
     {
         for (ii = 0; ii < 3; ++ii)
-            wbuf_sleb128(out, filter.weight[ii]);
-        wbuf_uleb128(out, (uint64_t)filter.bits);
+            wbuf_sleb128(out, plan.form.filter.weight[ii]);
+        wbuf_uleb128(out, (uint64_t)plan.form.filter.bits);
     }
     wbuf_uleb128(out, (uint64_t)n_gaps);
     if (gaps.used)
@@ -3334,7 +3453,9 @@ static void encode_soc3_packed(struct wbuf *out, struct rnx2srnx_scratch *scratc
         if (unpred.used)
             wbuf_append(out, unpred.data, unpred.used);
     }
-    encode_tans(out, vals, n_coded);
+    encode_tans(out, plan.uu, n_coded, plan.choices);
+    free(plan.uu);
+    free(plan.choices);
     wbuf_free(&gaps);
     wbuf_free(&unpred);
 }
@@ -3462,7 +3583,8 @@ static size_t write_soc_chunk(struct mmbuf *mm,
         double est[2];
         for (ii = 0; ii < 2; ++ii)
             est[ii] = soc2_estimate(scratch->present_scaled,
-                scratch->delta_matrix, scratch->seq + (size_t)ii * scratch->cap,
+                scratch->delta_matrix, scratch->filtered,
+                scratch->seq + (size_t)ii * scratch->cap,
                 obs_arr, obs_count, obs_gcd) + soc2_pred_bytes(pred[ii]);
         if (est[1] < est[0] * (1 - g_pred_margin))
             coded[0] = 0;
@@ -3614,8 +3736,8 @@ static struct sv_plan *plan_satellites(const struct rinex_data *data,
             plan->plans = calloc((size_t)p_sys->n_obs, sizeof *plan->plans);
             plan->t7 = calloc((size_t)sv->obs_used, sizeof *plan->t7);
             if (!plan->plans || !plan->t7
-                || soc2_plan_sv(data, sv, p_sys, glo_chan, epo2,
-                    g_format == FORMAT_SOC3, plan->t7, plan->plans) != 0)
+                || soc2_plan_sv(data, sv, p_sys, glo_chan, epo2, plan->t7,
+                    plan->plans) != 0)
             {
                 free_sv_plans(svp, count);
                 return NULL;
@@ -3951,7 +4073,7 @@ static void write_rclk_chunk(struct mmbuf *mm, struct rnx2srnx_scratch *scratch,
 
         for (ii = 0; ii < n_svp; ++ii)
         {
-            work = xrealloc(work, 11 * (size_t)svp[ii].sv->obs_used * sizeof *work);
+            work = xrealloc(work, 12 * (size_t)svp[ii].sv->obs_used * sizeof *work);
             for (jj = 0; jj < svp[ii].p_sys->n_obs; ++jj)
             {
                 struct soc2_plan *sp = &svp[ii].plans[jj];
@@ -4929,10 +5051,11 @@ static void usage(FILE *out, const char *argv0)
         "--soc2 writes revision 1.1 SOC2 chunks instead, and --socd writes\n"
         "  revision 1.0 SOCD chunks.  Files with picoseconds or flag-1 epochs are\n"
         "  still marked as 2.0.  Files that 2.0 cannot hold always use one of these.\n"
-        "--order-search chooses how delta orders are searched (default: guess).\n"
-        "--order-margin=<percent|off> and --pred-margin=<percent|off> (default: 5)\n"
-        "  skip delta orders, or codings with or without a predictor, whose\n"
-        "  estimates are worse by more than that margin; off codes them all.\n",
+        "--order-search chooses how delta orders are searched for SOC2 and SOCD\n"
+        "  (default: guess).\n"
+        "--order-margin=<percent|off> (for SOC2) and --pred-margin=<percent|off>\n"
+        "  (default: 5) skip delta orders, or codings with or without a predictor,\n"
+        "  whose estimates are worse by more than that margin; off codes them all.\n",
         argv0, EXIT_ALREADY_CURRENT);
 }
 
@@ -5948,7 +6071,7 @@ static int soc2_prepare_sv(struct file_ctx *ctx, struct sv_cache *svc,
     plans = malloc((size_t)n_obs * sizeof *plans);
     sym = malloc((size_t)count);
     if (!t7 || !plans || !sym
-        || soc2_plan_sv(data, sv, p_sys, ctx->glo_chan, ctx->epo2, 0, t7, plans) != 0)
+        || soc2_plan_sv(data, sv, p_sys, ctx->glo_chan, ctx->epo2, t7, plans) != 0)
     {
         fprintf(stderr, "Out of memory\n");
         free(t7); free(plans); free(sym);
