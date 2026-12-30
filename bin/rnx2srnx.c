@@ -45,6 +45,7 @@
 #include <immintrin.h>
 #endif
 #include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -842,8 +843,8 @@ static int rice_select_order(const int64_t *delta_matrix, int count,
  * satellite's reference carrier phase (the one present at the most
  * epochs) is coded without prediction; other carrier phases are
  * predicted from it, and pseudoranges and Doppler from the carrier phase
- * on their own band (or the reference) or from an earlier signal of the
- * same type, whichever is estimated to be smaller.  Whether the planned
+ * on their own band, the reference, or an earlier signal of the same type,
+ * whichever is estimated to be smaller.  Whether the planned
  * predictor pays off is decided per signal by comparing coded sizes.
  */
 
@@ -851,8 +852,10 @@ static int rice_select_order(const int64_t *delta_matrix, int count,
 #define SOC2_ABSENT INT64_MIN        /* no observation at this satellite epoch */
 #define SOC2_UNPRED (INT64_MIN + 1)  /* observation in an unpredicted-values block */
 
-/* Finest C/N0 step that soc3_find_scale() looks for. */
-#define SOC3_MAX_STEPS_PER_DB 400
+/* Finest step that soc3_find_scale() looks for, as the number of steps per
+ * unit.  With 1000 or more, a step would be no larger than the 0.001 units
+ * of RINEX. */
+#define SOC3_MAX_STEPS_PER_UNIT 999
 
 /* Doppler predictor max_span, in seconds (scaled to ticks when used). */
 #define SOC2_DOPPLER_MAX_SPAN 300
@@ -881,7 +884,9 @@ struct soc2_plan
 {
     struct soc2_pred pred; /* predictor to try; kind 0 if none applies */
     int64_t freq;          /* carrier frequency in Hz, or 0 if unknown */
+    int phase;             /* satellite's reference carrier phase, or -1 */
     int s_ref;             /* same-band S observation for SSIs, or -1 */
+    struct rnx_rational scale; /* a fraction only for SOC3 */
 };
 
 /** Carrier frequency in Hz of band \a band of system \a sys, or 0 if
@@ -1251,106 +1256,317 @@ static int64_t soc2_scale(const int64_t *obs, int count)
     return scale <= 0 || scale > 1000000 ? 1 : scale;
 }
 
+/** Finds the SOC3 scale \a *rs for the \a count observations in \a obs[].
+ *
+ * That is usually their greatest common divisor.  Some receivers measure
+ * C/N0 in steps of 1/16 or 1/32 dB, pseudoranges in steps of 1/128 or 1/256
+ * m, or Doppler in steps of 1/256 Hz, for example, which RINEX rounds to
+ * three decimals, leaving no common divisor.  In that case, this looks for
+ * the coarsest step of 1/n units, not a multiple of 0.001 units, that gives
+ * every value exactly.  Most values are not a multiple of any one wrong
+ * step, so each is rejected quickly. */
+static void soc3_find_scale(const int64_t *obs, int count, struct rnx_rational *rs)
+{
+    int64_t common = 0, last;
+    int per_unit, even, kk, present = 0;
+
+    rs->num = soc2_scale(obs, count);
+    rs->den = 1;
+    rs->even = 0;
+    for (kk = 0; kk < count; ++kk)
+    {
+        if (obs[kk] != INT64_MIN)
+        {
+            present++;
+            if (common != 1)
+                common = gcd(common, obs[kk]);
+        }
+    }
+    if (common != 1)
+        return;
+
+    for (per_unit = 3; per_unit <= SOC3_MAX_STEPS_PER_UNIT; ++per_unit)
+    {
+        int64_t div = gcd(1000, per_unit);
+        struct rnx_rational cand = { 1000 / div, per_unit / div, 0 };
+
+        if (cand.den == 1)
+            continue; /* an integer scale is enough */
+        /* The tie rule matters only if there can be ties. */
+        for (even = 0; even <= !(cand.den & 1); ++even)
+        {
+            cand.even = even;
+            for (kk = 0, last = INT64_MIN; kk < count; ++kk)
+            {
+                if (obs[kk] == INT64_MIN || obs[kk] == last)
+                    continue;
+                last = obs[kk];
+                if (rnx_rational_value(&cand,
+                    rnx_rdiv128((__int128)last * cand.den, cand.num)) != last)
+                    break;
+            }
+            if (kk == count)
+            {
+                /* A few values may have such a step by chance.  Use it only
+                 * if it saves more than its fields take; log2(x) is at least
+                 * its integer part, and more than 1 - 1/x. */
+                int64_t milli_bits = 1000 - per_unit;
+                int whole = 63 - __builtin_clzll(1000 / (unsigned)per_unit);
+                if (milli_bits < 1000 * whole)
+                    milli_bits = 1000 * whole;
+                if (milli_bits * present > 8000 * (int64_t)(uleb128_len((uint64_t)cand.num)
+                    + uleb128_len((uint64_t)cand.den << 1 | (unsigned)even)))
+                    *rs = cand;
+                return;
+            }
+        }
+    }
+}
+
+/** Sets \a *out to \a pred with predictions in units of \a scale, so that
+ * dividing by the scale is not a separate step with its own rounding.
+ * Returns zero if its numbers would be too large. */
+static int soc3_scale_pred(struct soc2_pred *out, const struct soc2_pred *pred,
+    const struct rnx_rational *scale)
+{
+    *out = *pred;
+    return !__builtin_mul_overflow(pred->num, scale->den, &out->num)
+        && !__builtin_mul_overflow(pred->den, scale->num, &out->den)
+        && !__builtin_mul_overflow(pred->clock_num, scale->den, &out->clock_num)
+        && !__builtin_mul_overflow(pred->clock_den, scale->num, &out->clock_den);
+}
+
+/** Fills \a steps[] with \a obs[] in units of \a scale. */
+static void soc3_steps(int64_t *steps, const int64_t *obs, int count,
+    const struct rnx_rational *scale)
+{
+    int kk;
+
+    for (kk = 0; kk < count; ++kk)
+        steps[kk] = obs[kk] == INT64_MIN ? INT64_MIN
+            : rnx_rdiv128((__int128)obs[kk] * scale->den, scale->num);
+}
+
+/** Estimated bytes for observation \a jj of \a sv at \a scale with predictor
+ * \a pred, including the predictor's fields.  \a work is a scratch array
+ * with room for 11 * sv->obs_used entries. */
+static double soc2_signal_bytes(int64_t *work, const struct rinex_data *data,
+    const struct rinex_satellite_data *sv, int jj,
+    const struct rnx_rational *scale, const struct soc2_pred *pred,
+    const int64_t *t7)
+{
+    const int64_t *obs = data->obs + sv->start[jj], *ref_vals = NULL;
+    int count = sv->obs_used;
+    int64_t *seq = work, *coded = seq + count, *steps = coded + count;
+    int64_t whole = scale->num;
+    struct soc2_pred calc = *pred;
+
+    if (scale->den != 1)
+    {
+        if (!soc3_scale_pred(&calc, pred, scale))
+            return HUGE_VAL;
+        soc3_steps(steps, obs, count, scale);
+        obs = steps;
+        whole = 1;
+    }
+    if (pred->kind != SRNX_PRED_NONE && pred->kind != SRNX_PRED_CLOCK)
+        ref_vals = data->obs + sv->start[pred->ref];
+    soc2_build_seq(seq, obs, count, whole, &calc, ref_vals, t7);
+    return soc2_estimate(coded, steps + count, seq, obs, count, whole)
+        + soc2_pred_bytes(pred);
+}
+
 /** Nonzero if codes \a aa and \a bb are both Doppler, both pseudoranges, or
- * both signal strengths from semi-codeless (Z) tracking of GPS P(Y).  Such
- * tracking combines L1 and L2, so receivers report equal or similar
- * strengths for S1W and S2W; other signals' strengths are not close
- * enough for prediction to be worth its cost. */
+ * both signal strengths that may come from semi-codeless (Z) tracking of GPS
+ * P(Y), which are S1W and S2W, or S1 and S2 in RINEX 2.  Such tracking
+ * combines L1 and L2, so receivers report equal or similar strengths for the
+ * two; other signals' strengths are not close enough for prediction to be
+ * worth its cost. */
 static int soc2_same_type(const char *aa, const char *bb)
 {
     if (aa[0] == 'D')
         return bb[0] == 'D';
     if (aa[0] == 'S')
-        return bb[0] == 'S' && aa[2] == 'W' && bb[2] == 'W';
+        return bb[0] == 'S' && aa[2] == bb[2]
+            && (aa[2] == 'W' || ((aa[2] == '\0' || aa[2] == ' ')
+                && (aa[1] == '1' || aa[1] == '2') && (bb[1] == '1' || bb[1] == '2')));
     return (aa[0] == 'C' || aa[0] == 'P') && (bb[0] == 'C' || bb[0] == 'P');
 }
 
-/** Reconsiders the predictors in \a plans[] for the pseudoranges, Doppler
- * and signal strengths of \a sv: each may instead be predicted from an
- * earlier signal of the same type (see soc2_same_type()), if
- * soc2_estimate() says that is smaller.  Pseudoranges from one satellite
- * share noise, and Doppler shares even more, that a carrier phase does not
- * predict.
+/** Sets \a pred to predict a pseudorange or Doppler, as \a type says, on a
+ * carrier of \a freq Hz, from carrier phase \a phase, whose carrier has
+ * \a f_phase Hz.  \a ticks is the number of time units in a second. */
+static void soc2_from_phase(struct soc2_pred *pred, char type, int64_t freq,
+    int phase, int64_t f_phase, int64_t ticks)
+{
+    memset(pred, 0, sizeof *pred);
+    pred->ref = phase;
+    pred->ticks = ticks;
+    if (type == 'D')
+    {
+        pred->kind = SRNX_PRED_RATE;
+        pred->stencil = 1;
+        pred->max_span = (uint64_t)(SOC2_DOPPLER_MAX_SPAN * ticks);
+        soc2_set_ratio(pred, -freq, f_phase);
+    }
+    else
+    {
+        pred->kind = SRNX_PRED_VALUE;
+        soc2_set_ratio(pred, 299792458, f_phase);
+    }
+}
+
+/** Reconsiders the predictors in \a plans[] for the signals of \a sv that are
+ * of the same type as signal \a first, which is the first of them: each may
+ * instead be predicted from the satellite's reference carrier phase \a ref
+ * (if not negative), or from an earlier signal of the same type (see
+ * soc2_same_type()), if soc2_signal_bytes() says that is smaller.
+ * Pseudoranges from one satellite share noise, and Doppler shares even more,
+ * that a carrier phase does not predict.
+ *
+ * A signal's own planned predictor may be a carrier phase that is itself
+ * predicted from the reference.  Such a signal cannot be a reference, because
+ * prediction chains have at most two steps, so if \a hub is not negative,
+ * that signal is predicted from \a ref even if that makes it larger.
  *
  * A reference always precedes its user in the order of observation codes,
- * and is itself unpredicted or predicted from an unpredicted signal, which
- * keeps prediction chains within the format's limit of two steps.  (The
- * encoder may still drop a planned predictor, which only shortens them.)
+ * and is itself unpredicted or predicted from an unpredicted signal.  (The
+ * encoder may still drop a planned predictor, which only shortens chains.)
  * A signal strength's reference is always unpredicted, because older
  * versions of the reader reject SSI references predicted in two steps.
- * Returns 0, or -1 if out of memory. */
-static int soc2_plan_same_type(const struct rinex_data *data,
+ * Returns the estimated bytes for all of these signals. */
+static double soc2_plan_group(int64_t *work, const struct rinex_data *data,
     const struct rinex_satellite_data *sv,
-    const struct rinex_system_data *p_sys, int glo_chan, const int64_t *t7,
-    struct soc2_plan *plans)
+    const struct rinex_system_data *p_sys, int64_t ticks, const int64_t *t7,
+    int first, int ref, int hub, struct soc2_plan *plans)
 {
-    size_t count = (size_t)sv->obs_used;
-    int64_t *work, *seq, *coded, *delta_matrix;
+    const char type = p_sys->obs[first][0];
+    double total = 0;
     int jj, kk;
 
-    work = malloc(10 * count * sizeof *work);
-    if (!work)
-        return -1;
-    seq = work;
-    coded = seq + count;
-    delta_matrix = coded + count;
-
-    for (jj = 1; jj < p_sys->n_obs; ++jj)
+    for (jj = first; jj < p_sys->n_obs; ++jj)
     {
         const char *code = p_sys->obs[jj];
-        const int64_t *obs;
-        double best = -1; /* negative until the planned predictor is costed */
-        int64_t scale = 1;
+        struct soc2_plan *plan = &plans[jj];
+        struct soc2_pred pred;
+        double best, est;
 
-        if (sv->start[jj] < 0)
+        if (sv->start[jj] < 0
+            || (jj != first && !soc2_same_type(code, p_sys->obs[first])))
             continue;
-        obs = data->obs + sv->start[jj];
 
-        for (kk = 0; kk < jj; ++kk)
+        if (type != 'S' && ref >= 0 && plan->freq
+            && (plan->pred.kind == SRNX_PRED_NONE || plan->pred.ref != ref))
+        {
+            soc2_from_phase(&pred, type, plan->freq, ref, plans[ref].freq,
+                ticks);
+            best = soc2_signal_bytes(work, data, sv, jj, &plan->scale, &pred, t7);
+            est = jj == hub ? HUGE_VAL : soc2_signal_bytes(work, data, sv, jj,
+                &plan->scale, &plan->pred, t7);
+            if (best < est)
+                plan->pred = pred;
+            else
+                best = est;
+        }
+        else
+            best = soc2_signal_bytes(work, data, sv, jj, &plan->scale,
+                &plan->pred, t7);
+
+        for (kk = first; kk < jj; ++kk)
         {
             const struct soc2_pred *kk_pred = &plans[kk].pred;
-            struct soc2_pred pred = {.kind = SRNX_PRED_VALUE, .num = 1, .den = 1};
-            double est;
 
             if (sv->start[kk] < 0 || !soc2_same_type(code, p_sys->obs[kk]))
                 continue;
             if (kk_pred->kind != SRNX_PRED_NONE
-                && (code[0] == 'S'
-                    || plans[kk_pred->ref].pred.kind != SRNX_PRED_NONE))
+                && (type == 'S' || plans[kk_pred->ref].pred.kind != SRNX_PRED_NONE))
                 continue;
+            memset(&pred, 0, sizeof pred);
+            pred.kind = SRNX_PRED_VALUE;
             pred.ref = kk;
-            if (code[0] == 'D')
+            pred.num = 1;
+            pred.den = 1;
+            if (type == 'D')
             {
-                int64_t f_tgt = soc2_freq_hz(sv->id[0], code[1], glo_chan);
-                int64_t f_ref = soc2_freq_hz(sv->id[0], p_sys->obs[kk][1], glo_chan);
-                if (!f_tgt || !f_ref)
+                if (!plan->freq || !plans[kk].freq)
                     continue;
-                soc2_set_ratio(&pred, f_tgt, f_ref);
+                soc2_set_ratio(&pred, plan->freq, plans[kk].freq);
             }
-
-            if (best < 0)
-            {
-                const struct soc2_pred *planned = &plans[jj].pred;
-                scale = soc2_scale(obs, sv->obs_used);
-                soc2_build_seq(seq, obs, sv->obs_used, scale, planned,
-                    planned->kind != SRNX_PRED_NONE
-                        ? data->obs + sv->start[planned->ref] : NULL, t7);
-                best = soc2_estimate(coded, delta_matrix, seq, obs,
-                    sv->obs_used, scale) + soc2_pred_bytes(planned);
-            }
-            soc2_build_seq(seq, obs, sv->obs_used, scale, &pred,
-                data->obs + sv->start[kk], t7);
-            est = soc2_estimate(coded, delta_matrix, seq, obs,
-                sv->obs_used, scale) + soc2_pred_bytes(&pred);
+            est = soc2_signal_bytes(work, data, sv, jj, &plan->scale, &pred, t7);
             if (est < best)
             {
                 best = est;
-                plans[jj].pred = pred;
+                plan->pred = pred;
             }
         }
+        total += best;
+    }
+    return total;
+}
+
+/** Reconsiders the predictors in \a plans[] for the pseudoranges, Doppler
+ * and signal strengths of \a sv, with soc2_plan_group().  \a present[] has the
+ * number of values of each signal, and \a ref is the reference carrier phase
+ * or -1.
+ * Returns 0, or -1 if out of memory. */
+static int soc2_plan_same_type(const struct rinex_data *data,
+    const struct rinex_satellite_data *sv,
+    const struct rinex_system_data *p_sys, int64_t ticks, const int64_t *t7,
+    const int *present, int ref, struct soc2_plan *plans)
+{
+    const size_t n_obs = (size_t)p_sys->n_obs;
+    int64_t *work;
+    struct soc2_plan *trial;
+    int first, jj, kk;
+
+    work = malloc(11 * (size_t)sv->obs_used * sizeof *work);
+    trial = malloc(n_obs * sizeof *trial);
+    if (!work || !trial)
+    {
+        free(work);
+        free(trial);
+        return -1;
+    }
+
+    for (first = 0; first < p_sys->n_obs; ++first)
+    {
+        const char *code = p_sys->obs[first];
+        int hub = first, n_group = 0;
+        double plain;
+
+        /* Is this the first signal of its type? */
+        if (sv->start[first] < 0 || !soc2_same_type(code, code))
+            continue;
+        for (kk = 0; kk < first; ++kk)
+            if (sv->start[kk] >= 0 && soc2_same_type(code, p_sys->obs[kk]))
+                break;
+        if (kk < first)
+            continue;
+
+        /* The hub is the signal with the most values. */
+        for (jj = first; jj < p_sys->n_obs; ++jj)
+        {
+            if (sv->start[jj] < 0 || !soc2_same_type(code, p_sys->obs[jj]))
+                continue;
+            n_group++;
+            if (present[jj] > present[hub])
+                hub = jj;
+        }
+
+        memcpy(trial, plans, n_obs * sizeof *trial);
+        plain = soc2_plan_group(work, data, sv, p_sys, ticks, t7, first,
+            ref, -1, plans);
+        /* The hub matters only if it was going to be the end of a chain. */
+        if (n_group > 1 && code[0] != 'S' && ref >= 0
+            && plans[hub].pred.kind != SRNX_PRED_NONE
+            && plans[plans[hub].pred.ref].pred.kind != SRNX_PRED_NONE
+            && soc2_plan_group(work, data, sv, p_sys, ticks, t7, first,
+                ref, hub, trial) < plain)
+            memcpy(plans, trial, n_obs * sizeof *trial);
     }
 
     free(work);
+    free(trial);
     return 0;
 }
 
@@ -1358,18 +1574,19 @@ static int soc2_plan_same_type(const struct rinex_data *data,
  * (satellite epoch times in ticks from rnx_epoch_ticks(), picoseconds if
  * \a epo2 and otherwise 1e-7 s; obs_used entries) and \a plans[]
  * (p_sys->n_obs entries).  \a glo_chan_tab is from soc2_parse_glo_chan().
+ * Scales may be fractions, as in SOC3, if \a fractions is nonzero.
  * Returns 0, or -1 if out of memory. */
 static int soc2_plan_sv(const struct rinex_data *data,
     const struct rinex_satellite_data *sv,
     const struct rinex_system_data *p_sys, const signed char glo_chan_tab[100],
-    int epo2, int64_t *t7, struct soc2_plan *plans)
+    int epo2, int fractions, int64_t *t7, struct soc2_plan *plans)
 {
     int64_t ticks = epo2 ? RNX_TICKS_PER_SEC_E12 : RNX_TICKS_PER_SEC_E7;
     __int128 t0_ps = data->epoch_used ? rnx_epoch_time_ps(&data->epoch[0]) : 0;
     int count = sv->obs_used, n_obs = p_sys->n_obs;
     char sys = sv->id[0];
     int *present;
-    int jj, kk, ref = -1, glo_chan = 0;
+    int jj, kk, ref = -1, glo_chan = 0, res;
 
     present = calloc((size_t)n_obs, sizeof *present);
     if (!present)
@@ -1439,8 +1656,15 @@ static int soc2_plan_sv(const struct rinex_data *data,
         pred->den = 1;
         pred->ticks = ticks;
         plans[jj].s_ref = -1;
+        plans[jj].phase = ref;
+        plans[jj].freq = 0;
+        plans[jj].scale = (struct rnx_rational){ 1, 1, 0 };
         if (sv->start[jj] < 0)
             continue;
+        if (fractions)
+            soc3_find_scale(data->obs + sv->start[jj], count, &plans[jj].scale);
+        else
+            plans[jj].scale.num = soc2_scale(data->obs + sv->start[jj], count);
         plans[jj].s_ref = soc2_same_band(p_sys, sv, present, 'S', code, jj);
 
         f_tgt = soc2_freq_hz(sys, code[1], glo_chan);
@@ -1457,26 +1681,14 @@ static int soc2_plan_sv(const struct rinex_data *data,
             pred->ref = ref;
             soc2_set_ratio(pred, f_tgt, f_ref);
         }
-        else if (code[0] == 'C' || code[0] == 'P')
-        {
-            int64_t f_src = soc2_freq_hz(sys, p_sys->obs[src][1], glo_chan);
-            pred->kind = SRNX_PRED_VALUE;
-            pred->ref = src;
-            soc2_set_ratio(pred, 299792458, f_src);
-        }
-        else if (code[0] == 'D')
-        {
-            int64_t f_src = soc2_freq_hz(sys, p_sys->obs[src][1], glo_chan);
-            pred->kind = SRNX_PRED_RATE;
-            pred->ref = src;
-            pred->stencil = 1;
-            pred->max_span = (uint64_t)(SOC2_DOPPLER_MAX_SPAN * ticks);
-            soc2_set_ratio(pred, -f_tgt, f_src);
-        }
+        else if (code[0] == 'C' || code[0] == 'P' || code[0] == 'D')
+            soc2_from_phase(pred, code[0], f_tgt, src,
+                soc2_freq_hz(sys, p_sys->obs[src][1], glo_chan), ticks);
     }
 
+    res = soc2_plan_same_type(data, sv, p_sys, ticks, t7, present, ref, plans);
     free(present);
-    return soc2_plan_same_type(data, sv, p_sys, glo_chan, t7, plans);
+    return res;
 }
 
 #if !defined(RNX2SRNX_ENCODER)
@@ -3149,54 +3361,6 @@ static void wbuf_rle_symbols(struct wbuf *wb, const unsigned char *sym,
     wbuf_free(&rle);
 }
 
-/** Finds the SOC3 scale \a *rs for the \a count observations in \a obs[].
- *
- * That is usually their greatest common divisor.  Some receivers measure
- * C/N0 in steps of 1/16 or 1/32 dB, for example, which RINEX rounds to
- * three decimals, leaving no common divisor.  If these are signal strengths
- * (\a is_snr), this then looks for the coarsest step of 1/n dB, not a
- * multiple of 0.001 dB, that gives every value exactly.  Most values are not
- * a multiple of any one wrong step, so each is rejected quickly. */
-static void soc3_find_scale(const int64_t *obs, int count, int is_snr,
-    struct rnx_rational *rs)
-{
-    int per_db, even, kk;
-
-    rs->num = soc2_scale(obs, count);
-    for (kk = 0; kk < count && obs[kk] == INT64_MIN; )
-        ++kk;
-    if (kk == count)
-        is_snr = 0; /* any step gives no values at all */
-    for (per_db = 3; is_snr && rs->num == 1 && per_db <= SOC3_MAX_STEPS_PER_DB;
-        ++per_db)
-    {
-        int64_t div = gcd(1000, per_db);
-
-        if (div == per_db)
-            continue; /* an integer scale is enough */
-        rs->num = 1000 / div;
-        rs->den = per_db / div;
-        /* The tie rule matters only if there can be ties. */
-        for (even = 0; even <= !(rs->den & 1); ++even)
-        {
-            rs->even = even;
-            for (kk = 0; kk < count; ++kk)
-            {
-                if (obs[kk] == INT64_MIN)
-                    continue;
-                if (rnx_rational_value(rs,
-                    rnx_rdiv128((__int128)obs[kk] * rs->den, rs->num)) != obs[kk])
-                    break;
-            }
-            if (kk == count)
-                return;
-        }
-        rs->num = 1;
-    }
-    rs->den = 1;
-    rs->even = 0;
-}
-
 /** Write a SOC2 or SOC3 chunk (as g_format says) for one (satellite,
  * signal) pair, using the planned
  * predictor and SSI reference only where they make the chunk smaller.
@@ -3221,8 +3385,8 @@ static size_t write_soc_chunk(struct mmbuf *mm,
     int obs_count, ii, jj, bad, n_cand, best, ssi_ref = 0, n_resid, coded[2];
     const int soc3 = g_format == FORMAT_SOC3;
     const int kind_bits = soc3 ? 3 : 2; /* in the mode value */
-    struct rnx_rational scale;
-    int64_t obs_gcd, *steps = NULL;
+    const struct rnx_rational scale = plan->scale;
+    int64_t obs_gcd = 1, *steps = NULL;
 
     if (sv->start[sig_idx] < 0)
         return 0;
@@ -3236,19 +3400,15 @@ static size_t write_soc_chunk(struct mmbuf *mm,
     memcpy(obs_name, sv->id, 3);
     memcpy(obs_name + 4, p_sys->obs[sig_idx], 3);
 
-    obs_gcd = 1;
     if (soc3)
     {
-        soc3_find_scale(obs_arr, obs_count, obs_name[4] == 'S', &scale);
         /* Code counts of steps, as if they were the observations. */
         steps = xrealloc(NULL, (size_t)obs_count * sizeof *steps);
-        for (ii = 0; ii < obs_count; ++ii)
-            steps[ii] = obs_arr[ii] == INT64_MIN ? INT64_MIN
-                : rnx_rdiv128((__int128)obs_arr[ii] * scale.den, scale.num);
+        soc3_steps(steps, obs_arr, obs_count, &scale);
         obs_arr = steps;
     }
     else
-        obs_gcd = soc2_scale(obs_arr, obs_count);
+        obs_gcd = scale.num;
 
     /* SSI coding: plain, or against the planned S observation. */
     sym = (unsigned char *)xrealloc(NULL, (size_t)obs_count);
@@ -3278,13 +3438,8 @@ static size_t write_soc_chunk(struct mmbuf *mm,
     for (ii = 0; ii < n_cand; ++ii)
     {
         struct soc2_pred calc = *pred[ii];
-        /* Dividing the prediction by the scale is not a separate step. */
         coded[ii] = 1;
-        if (soc3 && ii
-            && (__builtin_mul_overflow(calc.num, scale.den, &calc.num)
-                || __builtin_mul_overflow(calc.den, scale.num, &calc.den)
-                || __builtin_mul_overflow(calc.clock_num, scale.den, &calc.clock_num)
-                || __builtin_mul_overflow(calc.clock_den, scale.num, &calc.clock_den)))
+        if (soc3 && ii && !soc3_scale_pred(&calc, pred[ii], &scale))
         {
             n_cand = 1;
             break;
@@ -3459,8 +3614,8 @@ static struct sv_plan *plan_satellites(const struct rinex_data *data,
             plan->plans = calloc((size_t)p_sys->n_obs, sizeof *plan->plans);
             plan->t7 = calloc((size_t)sv->obs_used, sizeof *plan->t7);
             if (!plan->plans || !plan->t7
-                || soc2_plan_sv(data, sv, p_sys, glo_chan, epo2, plan->t7,
-                    plan->plans) != 0)
+                || soc2_plan_sv(data, sv, p_sys, glo_chan, epo2,
+                    g_format == FORMAT_SOC3, plan->t7, plan->plans) != 0)
             {
                 free_sv_plans(svp, count);
                 return NULL;
@@ -3764,23 +3919,6 @@ static int64_t *clock_at_satellite(const struct rinex_satellite_data *sv,
     return res;
 }
 
-/** Estimated bytes for signal \a obs_idx of \a plan with \a pred. */
-static double clock_signal_bytes(struct rnx2srnx_scratch *scratch,
-    const struct rinex_data *data, const struct sv_plan *plan, int obs_idx,
-    const struct soc2_pred *pred)
-{
-    const int64_t *obs = data->obs + plan->sv->start[obs_idx];
-    int count = plan->sv->obs_used;
-    int64_t scale = soc2_scale(obs, count);
-
-    scratch_reserve(scratch, (size_t)count);
-    soc2_build_seq(scratch->seq, obs, count, scale, pred,
-        pred->kind == SRNX_PRED_NONE || pred->kind == SRNX_PRED_CLOCK
-            ? NULL : data->obs + plan->sv->start[pred->ref], plan->t7);
-    return soc2_estimate(scratch->present_scaled, scratch->delta_matrix,
-        scratch->seq, obs, count, scale) + soc2_pred_bytes(pred);
-}
-
 /** Estimates the receiver clock columns, and writes those that save more
  * than they cost in an RCLK chunk, updating the plans in \a svp[] to use
  * them. */
@@ -3789,7 +3927,9 @@ static void write_rclk_chunk(struct mmbuf *mm, struct rnx2srnx_scratch *scratch,
 {
     struct wbuf payload, columns, packed;
     struct rnx_rational scale = { 1, 1, 0 };
-    int64_t *values, *scaled, step;
+    /* RCLK is only in files with SOC3 and EPO2. */
+    const int64_t ticks = RNX_TICKS_PER_SEC_E12;
+    int64_t *values, *scaled, *work = NULL, step;
     int column, n_columns = 0, ii, jj, ee;
 
     if (data->epoch_used <= 0)
@@ -3811,6 +3951,7 @@ static void write_rclk_chunk(struct mmbuf *mm, struct rnx2srnx_scratch *scratch,
 
         for (ii = 0; ii < n_svp; ++ii)
         {
+            work = xrealloc(work, 11 * (size_t)svp[ii].sv->obs_used * sizeof *work);
             for (jj = 0; jj < svp[ii].p_sys->n_obs; ++jj)
             {
                 struct soc2_plan *sp = &svp[ii].plans[jj];
@@ -3818,7 +3959,14 @@ static void write_rclk_chunk(struct mmbuf *mm, struct rnx2srnx_scratch *scratch,
                 int64_t div = gcd(sp->freq, CLOCK_FREQ_HZ);
                 double before, after;
 
-                if (!clock_applies(&svp[ii], jj, column))
+                /* A Doppler that was to be predicted from another may be
+                 * smaller with the carrier phase and clock together. */
+                if (column == CLOCK_DOPPLER && sp->pred.kind == SRNX_PRED_VALUE
+                    && svp[ii].p_sys->obs[jj][0] == 'D' && sp->freq
+                    && sp->phase >= 0)
+                    soc2_from_phase(&pred, 'D', sp->freq, sp->phase,
+                        svp[ii].plans[sp->phase].freq, ticks);
+                else if (!clock_applies(&svp[ii], jj, column))
                     continue;
                 if (!svp[ii].clock[column])
                     svp[ii].clock[column] = clock_at_satellite(svp[ii].sv, values);
@@ -3828,8 +3976,10 @@ static void write_rclk_chunk(struct mmbuf *mm, struct rnx2srnx_scratch *scratch,
                 pred.clock_num = sp->freq / div;
                 pred.clock_den = (uint64_t)(CLOCK_FREQ_HZ / div);
                 pred.clock_vals = svp[ii].clock[column];
-                before = clock_signal_bytes(scratch, data, &svp[ii], jj, &sp->pred);
-                after = clock_signal_bytes(scratch, data, &svp[ii], jj, &pred);
+                before = soc2_signal_bytes(work, data, svp[ii].sv, jj, &sp->scale,
+                    &sp->pred, svp[ii].t7);
+                after = soc2_signal_bytes(work, data, svp[ii].sv, jj, &sp->scale,
+                    &pred, svp[ii].t7);
                 if (after >= before)
                     continue;
                 saved += before - after;
@@ -3874,6 +4024,7 @@ static void write_rclk_chunk(struct mmbuf *mm, struct rnx2srnx_scratch *scratch,
     }
     wbuf_free(&columns);
     free(values);
+    free(work);
 }
 
 /* ---- Write SATE chunk ---- */
@@ -5797,7 +5948,7 @@ static int soc2_prepare_sv(struct file_ctx *ctx, struct sv_cache *svc,
     plans = malloc((size_t)n_obs * sizeof *plans);
     sym = malloc((size_t)count);
     if (!t7 || !plans || !sym
-        || soc2_plan_sv(data, sv, p_sys, ctx->glo_chan, ctx->epo2, t7, plans) != 0)
+        || soc2_plan_sv(data, sv, p_sys, ctx->glo_chan, ctx->epo2, 0, t7, plans) != 0)
     {
         fprintf(stderr, "Out of memory\n");
         free(t7); free(plans); free(sym);

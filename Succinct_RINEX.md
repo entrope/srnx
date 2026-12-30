@@ -733,10 +733,12 @@ Usually `sden` is 1, and `snum` is the greatest common divisor of the
 values.
 For example, `snum` is 500 for values that are multiples of 0.5 units.
 
-Other values of `sden` are for signal strengths that a receiver measured in
-steps such as 1/16 or 1/32 dB, which have no useful common divisor once
-they are rounded to three decimals.
-For example, `snum / sden` is 125 / 2 for steps of 1/16 dB.
+Other values of `sden` are for values that a receiver measured in steps
+such as 1/16 or 1/32 dB (signal strengths), 1/128 or 1/256 m
+(pseudoranges) or 1/256 Hz (Doppler), which have no useful common divisor
+once they are rounded to three decimals.
+For example, `snum / sden` is 125 / 2 for steps of 1/16 dB, and 125 / 32
+for steps of 1/256 m.
 Both tie rules occur in practice.
 
 #### Filter
@@ -866,10 +868,11 @@ Recommended encoding procedure for each satellite:
 
 1. Find each signal's scale from the values that are present.
    This is usually their greatest common divisor.
-   If a signal strength has no common divisor, look for a fraction that
-   gives every value exactly, such as by trying steps of 1/3 dB, 1/6 dB, 1/7
-   dB and so on.
+   If they have no common divisor, look for a fraction that gives every
+   value exactly, such as by trying steps of 1/3 unit, 1/6 unit, 1/7 unit
+   and so on, up to 1/999 unit.
    Values that do not have such steps rule out each candidate quickly.
+   This applies to signals of every type.
 1. Choose a reference carrier phase for each satellite, typically the
    one present at the most epochs, and code it without a reference.
    For each other observation code, subtract the prediction from the
@@ -895,6 +898,11 @@ Recommended encoding procedure for each satellite:
      This is usually much smaller than prediction from carrier phase.
      The earlier signal must be unpredicted, or predicted from an
      unpredicted signal, to respect the limit on prediction chains.
+     If the first pseudorange or Doppler is predicted from a carrier phase
+     that is itself predicted from the reference phase, later ones cannot
+     use it.
+     Predicting it directly from the reference phase is usually about as
+     good, and lets them do so.
    - The GPS signal strength `S2W`, from `S1W`: kind 1 with
      `num / den = 1`.
      Many receivers report equal or nearly equal values for the two,
@@ -906,6 +914,8 @@ Recommended encoding procedure for each satellite:
      frequency for which the column holds cycles.
      Any Doppler that would use kind 2 can use kind 4 instead, with a
      second column for Doppler.
+     A Doppler that is smaller when predicted from another one than with
+     kind 2 may be smaller still with kind 4, so compare those too.
      See the [`RCLK` chunk](#rclk-chunk).
    - For GLONASS FDMA signals, the frequencies depend on the
      satellite's frequency channel (from the `GLONASS SLOT / FRQ #`

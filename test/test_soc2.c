@@ -39,9 +39,10 @@ static const char *raw_path = "test_soc2_raw.srnx";
 static const char *bad_path = "test_soc2_bad.srnx";
 
 /* Are signal strengths in steps of 1/32 dB (S1C, with ties to even) and
- * 1/16 dB (others, with ties away from zero)?  This also adds gaps in
- * satellite 3's L2W, D2W and S2W, each followed by an LLI for L2W. */
-static int fine_strengths;
+ * 1/16 dB (others, with ties away from zero), and C1C, C2W and D1C also in
+ * fractional steps?  This also adds gaps in satellite 3's L2W, D2W and S2W,
+ * each followed by an LLI for L2W. */
+static int fine_steps;
 
 /* Nonzero to write phases and Doppler with noise from the receiver clock. */
 static int noisy_clock;
@@ -67,18 +68,18 @@ static void field(FILE *out, double value, int present, char ssi)
         fprintf(out, "%16s", "");
 }
 
-/* Rounds \a value to a multiple of 1/\a per_db, then to three decimals. */
-static double strength_step(double value, int per_db, int even)
+/* Rounds \a value to a multiple of 1/\a per_unit, then to three decimals. */
+static double fine_step(double value, int per_unit, int even)
 {
-    struct rnx_rational rs = { 1000, per_db, even };
-    return rnx_rational_value(&rs, llround(value * per_db)) / 1000.0;
+    struct rnx_rational rs = { 1000, per_unit, even };
+    return rnx_rational_value(&rs, llround(value * per_unit)) / 1000.0;
 }
 
 static void write_rinex(void)
 {
     const double c = 299792458.0, f1 = 1575420000.0, f2 = 1227600000.0;
     FILE *out = fopen(rnx_path, "w");
-    unsigned rng = 1, s_rng = 2, clock_rng = 3;
+    unsigned rng = 1, s_rng = 2, clock_rng = 3, d_rng = 4;
     double clock = 0, clock_rate = 0;
     int ee, ss;
 
@@ -108,6 +109,7 @@ static void write_rinex(void)
         for (ss = 0; ss < N_SATS; ++ss)
         {
             double tt = ee, range, rate, s1, s2, code_noise, dopp_noise;
+            double c1, c2, d1, d2;
             int l1_present, l2_present;
 
             if (ss == 1 && ee >= 40 && ee < 45)
@@ -118,37 +120,51 @@ static void write_rinex(void)
             s1 = 44.0 + 6.0 * sin(tt / 15.0 + ss);
             /* S1W and S2W are equal, but too noisy to predict otherwise. */
             s2 = s1 - 4.0 + noise(&s_rng);
-            if (fine_strengths)
+            if (fine_steps)
             {
-                s1 = strength_step(s1, 32, 1);
-                s2 = strength_step(s2, 16, 0);
+                s1 = fine_step(s1, 32, 1);
+                s2 = fine_step(s2, 16, 0);
             }
             /* Satellite 1's L1C is missing for two epochs, so its C1C has
              * no prediction there (an unpredicted-values block). */
             l1_present = !(ss == 0 && (ee == 30 || ee == 31));
 
-            l2_present = !(fine_strengths && ss == 2
+            l2_present = !(fine_steps && ss == 2
                 && ((ee >= 10 && ee < 13) || ee == 50));
 
             /* Most pseudorange and Doppler noise is common to both bands, so
              * the second band is best predicted from the first. */
             code_noise = 0.3 * noise(&rng);
             dopp_noise = 0.02 * noise(&rng);
+            c1 = range + code_noise;
+            c2 = range + code_noise + 0.01 * noise(&rng);
+            d1 = -rate * f1 / c + dopp_noise;
+            d2 = d1 * f2 / f1;
+            /* Satellite 2's D1C is too noisy to predict its D2W well, but
+             * without the clock, it is the best that there is. */
+            if (noisy_clock && ss == 1)
+                d1 += 2.0 * noise(&d_rng);
+            if (fine_steps)
+            {
+                c1 = fine_step(c1, 128, 0);
+                c2 = fine_step(c2, 256, 1);
+                d1 = fine_step(d1, 512, 0);
+            }
 
             fprintf(out, "G%02d", ss + 1);
-            field(out, range + code_noise, 1, ' ');
+            field(out, c1, 1, ' ');
             field(out, range * f1 / c + 1000.0 * (ss + 1), l1_present,
                 (char)('0' + (int)(s1 / 6)));
-            field(out, -rate * f1 / c + dopp_noise, 1, ' ');
+            field(out, d1, 1, ' ');
             /* S1C has SSIs, but must not be its own SSI reference. */
             field(out, s1, 1, (char)('0' + (int)(s1 / 6)));
             field(out, s2, 1, ' ');
-            field(out, range + code_noise + 0.01 * noise(&rng), 1, ' ');
-            if (fine_strengths && ss == 2 && (ee == 13 || ee == 51))
+            field(out, c2, 1, ' ');
+            if (fine_steps && ss == 2 && (ee == 13 || ee == 51))
                 next_lli = '1';
             field(out, range * f2 / c - 2000.0 * (ss + 1), l2_present,
                 (char)('0' + (int)(s2 / 6)));
-            field(out, (-rate * f1 / c + dopp_noise) * f2 / f1, l2_present, ' ');
+            field(out, d2, l2_present, ' ');
             field(out, s2, l2_present, ' ');
             fputc('\n', out);
         }
@@ -294,6 +310,7 @@ static void check_modes(void)
     size_t len;
     int n, ii, kinds[4] = {0, 0, 0, 0}, ssi_refs = 0, self_refs = 0;
     int code_refs = 0, dopp_refs = 0, strength_refs = 0, long_chains = 0;
+    int refs[N_SATS][9], ss, jj;
 
     buf = read_file(raw_path, &len);
     ok(buf != NULL, "read digest-free SOC2 file");
@@ -302,6 +319,7 @@ static void check_modes(void)
     ok(len > 7 && buf[5] == 1 && buf[6] == 1, "SOC2 file has version 1.1");
     n = list_chunks(buf, len, "SOC2", chunks, 64);
     ok(n == N_SATS * 9, "one SOC2 chunk per signal (%d)", n);
+    memset(refs, -1, sizeof refs);
     for (ii = 0; ii < n; ++ii)
     {
         const unsigned char *pp = buf + chunks[ii].payload + 8;
@@ -312,30 +330,49 @@ static void check_modes(void)
         mode = uleb(&pp);
         kinds[mode & 3]++;
         ssi_refs += (mode >> 2) != 0;
+        ss = atoi((const char *)buf + chunks[ii].payload + 1) - 1;
+        jj = code ? (int)(code - codes) / 4 : 0;
         self_refs += code && (mode >> 2) == (uint64_t)(code - codes) / 4 + 1;
+        if (mode & 3)
+        {
+            uint64_t ssi_len = uleb(&pp);
+            pp += ssi_len;
+            refs[ss][jj] = (int)uleb(&pp);
+        }
         if ((mode & 3) == 1)
         {
             const unsigned char *payload = buf + chunks[ii].payload;
-            uint64_t ref, ssi_len = uleb(&pp);
-            pp += ssi_len;
-            ref = uleb(&pp);
+            int ref = refs[ss][jj];
             code_refs += !memcmp(payload + 4, "C2W", 3) && ref == 0;
             strength_refs += !memcmp(payload + 4, "S2W", 3) && ref == 4;
-            if (!memcmp(payload + 4, "D2W", 3) && ref == 2)
+            dopp_refs += !memcmp(payload + 4, "D2W", 3) && ref == 2;
+        }
+    }
+    for (ss = 0; ss < N_SATS; ++ss)
+    {
+        for (jj = 0; jj < 9; ++jj)
+        {
+            int steps = 0, ref = jj;
+            while (steps < 9 && refs[ss][ref] >= 0)
             {
-                dopp_refs++;
-                long_chains += !memcmp(payload, "G01", 3);
+                ref = refs[ss][ref];
+                steps++;
             }
+            long_chains += steps > 2;
         }
     }
     ok(kinds[1] > 0, "value predictors used (%d chunks)", kinds[1]);
     ok(kinds[2] > 0, "rate predictors used (%d chunks)", kinds[2]);
     ok(code_refs > 0, "C2W predicted from C1C (%d chunks)", code_refs);
-    ok(dopp_refs == N_SATS - 1, "D2W predicted from D1C (%d chunks)", dopp_refs);
+    ok(dopp_refs == N_SATS, "D2W predicted from D1C (%d chunks)", dopp_refs);
     ok(strength_refs == N_SATS, "S2W predicted from S1W (%d chunks)",
         strength_refs);
-    /* G01's reference phase is L2W, so D1C is predicted from L1C, which is
-     * predicted from L2W; D2W from D1C would be a third step. */
+    /* G01's reference phase is L2W, from which L1C is predicted.  If D1C were
+     * predicted from L1C, D2W from D1C would be a third step, so D1C must be
+     * predicted from L2W, or not at all. */
+    ok(refs[0][1] == 6 && refs[0][2] != 1 && refs[0][7] == 2,
+        "G01's D2W is predicted from D1C, which skips L1C (%d, %d, %d)",
+        refs[0][1], refs[0][2], refs[0][7]);
     ok(long_chains == 0, "prediction chains are at most two steps");
     ok(ssi_refs > 0, "SSI references used (%d chunks)", ssi_refs);
     ok(self_refs == 0, "no chunk is its own SSI reference (%d are)", self_refs);
@@ -589,9 +626,9 @@ static void check_soc3(void)
     const char *err;
     int res;
 
-    fine_strengths = 1;
+    fine_steps = 1;
     write_rinex();
-    fine_strengths = 0;
+    fine_steps = 0;
     err = rinex_load_file(rnx_path, &text);
     if (err)
         BAIL_OUT("synthetic RINEX did not load: %s", err);
@@ -628,8 +665,8 @@ static void check_soc3(void)
 
     counts = count_soc3();
     ok(counts.chunks == N_SATS * 9, "one SOC3 chunk per signal (%d)", counts.chunks);
-    ok(counts.fractions == N_SATS * 3, "signal strengths have fractional scales"
-        " (%d chunks)", counts.fractions);
+    ok(counts.fractions == N_SATS * 6, "C1C, C2W, D1C and signal strengths have"
+        " fractional scales (%d chunks)", counts.fractions);
     ok(counts.filters > 0, "filters used (%d chunks)", counts.filters);
     ok(counts.gaps > 0, "gaps listed (%d chunks)", counts.gaps);
     ok(counts.unpredicted > 0, "unpredicted values listed (%d chunks)",
@@ -846,8 +883,8 @@ static void check_clock(void)
     counts = count_soc3();
     ok(counts.kinds[3] == N_SATS, "reference phases use the clock (%d chunks)",
         counts.kinds[3]);
-    ok(counts.kinds[4] >= N_SATS, "Doppler uses the clock (%d chunks)",
-        counts.kinds[4]);
+    ok(counts.kinds[4] == N_SATS + 1, "each D1C, and G02's D2W, use the clock"
+        " (%d chunks)", counts.kinds[4]);
     check_scan(&counts);
 
     fuzz_chunks("RCLK", 0, 3000);
