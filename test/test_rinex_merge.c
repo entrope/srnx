@@ -12,6 +12,11 @@
  *  - A gap between pieces is rejected, unless -g is given.
  *  - Differing sample intervals are rejected, unless -f is given.
  *  - Single-epoch inputs are checked for gaps using INTERVAL.
+ *  - Spacings that vary slightly (30 Hz epochs, whose interval is not
+ *    a multiple of 1e-7 s, and 1 ms clock steps) are neither gaps nor
+ *    differing sample intervals, but one missing 30 Hz epoch is a gap.
+ *  - Inputs whose first epochs differ only in RINEX 4.02's picosecond
+ *    digits are put in order of time.
  *  - Records within one input that share a timestamp (an observation
  *    epoch, a flag-6 record and a flag-4 event) are all kept.
  *  - An output that is an input (directly, or by a symbolic or hard
@@ -131,6 +136,21 @@ static char *retime_epoch(int idx, const char *hhmmss)
     return res;
 }
 
+/** Return a copy of epoch \a idx with its "hh mm ss.sssssss" fields
+ * replaced by \a hhmmss, and with \a ps as its picosecond digits.
+ */
+static char *retime_epoch_ps(int idx, const char *hhmmss, const char *ps)
+{
+    char *old = retime_epoch(idx, hhmmss);
+    const char *eol = strchr(old, '\n');
+    char *res = malloc(strlen(old) + 80);
+
+    /* The digits are in columns 58 to 62, after the clock offset. */
+    sprintf(res, "%-56.*s %s%s", (int)(eol - old), old, ps, eol);
+    free(old);
+    return res;
+}
+
 /** Write a RINEX file from \a hdr and the NULL-terminated list of
  * epoch blocks that follows.
  */
@@ -180,7 +200,7 @@ int main(void)
     char *whole, *merged, *hdr, *text;
     int res;
 
-    plan(21);
+    plan(27);
     setenv("SOURCE_DATE_EPOCH", "1700000000", 1);
 
     res = run_merge("-o tm_whole.rnx " FIXTURE_V3_PATH);
@@ -260,6 +280,58 @@ int main(void)
     res = run_merge("-g tm_s1.rnx tm_s3.rnx > /dev/null");
     ok(res == 0, "-g allows a gap between single-epoch inputs");
 
+    /* 30 Hz: spacings of 0.0333333 s, except 0.0333334 s between the
+     * first two inputs; the third input starts one epoch too late. */
+    write_piece("tm_j1.rnx", header, 0,
+        retime_epoch(0, "00 00  0.1000000"),
+        retime_epoch(1, "00 00  0.1333333"),
+        retime_epoch(2, "00 00  0.1666666"), NULL);
+    write_piece("tm_j2.rnx", header, 0,
+        retime_epoch(0, "00 00  0.2000000"),
+        retime_epoch(1, "00 00  0.2333333"), NULL);
+    write_piece("tm_j3.rnx", header, 0,
+        retime_epoch(1, "00 00  0.2333333"),
+        retime_epoch(2, "00 00  0.2666666"), NULL);
+    res = run_merge("tm_j1.rnx tm_j2.rnx > /dev/null");
+    ok(res == 0, "consecutive 30 Hz inputs merge");
+    res = run_merge("tm_j1.rnx tm_j3.rnx > /dev/null");
+    ok(res != 0, "a missing 30 Hz epoch is a gap");
+
+    /* A clock step of 1 ms makes the second input's spacing 29.999 s;
+     * the third input's is 30 s, after a spacing of 30.001 s. */
+    write_piece("tm_j2.rnx", header, 0,
+        retime_epoch(0, "00 01  0.0000000"),
+        retime_epoch(1, "00 01 29.9990000"), NULL);
+    write_piece("tm_j3.rnx", header, 0,
+        retime_epoch(1, "00 02  0.0000000"),
+        retime_epoch(2, "00 02 30.0000000"), NULL);
+    res = run_merge("tm_p1.rnx tm_j2.rnx tm_j3.rnx > /dev/null");
+    ok(res == 0, "inputs with a 1 ms clock step merge");
+
+    /* First epochs 80 ns apart, in the same 1e-7 s, later one first. */
+    hdr = replace_line(header, "RINEX VERSION / TYPE",
+        "     4.02           OBSERVATION DATA    M                   "
+        "RINEX VERSION / TYPE\n");
+    write_piece("tm_j1.rnx", hdr, 0,
+        retime_epoch_ps(0, "00 00  0.0000000", "10000"), NULL);
+    write_piece("tm_j2.rnx", hdr, 0,
+        retime_epoch_ps(1, "00 00  0.0000000", "90000"), NULL);
+    res = run_merge("-o tm_ps.rnx tm_j2.rnx tm_j1.rnx");
+    ok(res == 0, "inputs less than 1e-7 s apart merge");
+    merged = slurp("tm_ps.rnx");
+    res = run_merge("-o tm_ps.rnx tm_j1.rnx tm_j2.rnx");
+    text = slurp("tm_ps.rnx");
+    ok(merged && text && !strcmp(merged, text),
+        "their order on the command line does not matter");
+    {
+        const char *early = merged ? strstr(merged, " 10000\n") : NULL;
+
+        ok(early && strstr(early, " 90000\n"),
+            "both epochs are kept, in order of time");
+    }
+    free(merged);
+    free(text);
+
     /* An observation epoch, a cycle-slip record and a special event,
      * all at the same time, within one input. */
     text = strdup(epochs[0]);
@@ -321,6 +393,10 @@ int main(void)
     remove("tm_s1.rnx");
     remove("tm_s2.rnx");
     remove("tm_s3.rnx");
+    remove("tm_j1.rnx");
+    remove("tm_j2.rnx");
+    remove("tm_j3.rnx");
+    remove("tm_ps.rnx");
     remove("tm_same.rnx");
     remove("tm_same_out.rnx");
     remove("tm_types.rnx");

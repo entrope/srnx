@@ -23,7 +23,8 @@
  * - Check that the headers agree, apart from CRINEX lines and labels
  *   that normally vary from file to file, that the inputs share a
  *   sample interval, and (unless -g) that there are no gaps between
- *   consecutive inputs.
+ *   consecutive inputs.  Both checks allow for some jitter in epoch
+ *   times (see interval_slack()).
  * - Pass 2: write the merged header, then every record from each input
  *   in turn, dropping observation epochs that are not later than the
  *   last epoch already written (overlap between adjacent files).
@@ -833,8 +834,9 @@ static int merge_input(
     return status;
 }
 
-/** qsort() comparator: order inputs by first observation epoch, then
- * by command-line position.
+/** qsort() comparator: order inputs by first observation epoch (to the
+ * picosecond, as merge_input() compares them), then by command-line
+ * position.
  */
 static int input_cmp(const void *va, const void *vb)
 {
@@ -842,15 +844,34 @@ static int input_cmp(const void *va, const void *vb)
 
     if (aa->first_e7 != bb->first_e7)
         return aa->first_e7 < bb->first_e7 ? -1 : 1;
+    if (aa->first.sec_ps != bb->first.sec_ps)
+        return aa->first.sec_ps < bb->first.sec_ps ? -1 : 1;
     return aa->arg_idx - bb->arg_idx;
 }
 
-/** Check that the inputs that have a sample interval agree on it.
+/** Return how far a spacing between epochs may differ from \a interval
+ * and still count as the same, in the same units.
+ *
+ * Spacings vary by 1e-7 s if the true interval is not a multiple of
+ * that (for example, at 30 Hz), and by more if the receiver's clock
+ * steps (typically by 1 ms) or its epochs are not at exact times.
+ * input.min_dt is the smallest spacing, so it is on the low side.
+ * A tenth of the interval covers these for ordinary sample rates, and
+ * is much less than the effect of a missing epoch.
+ */
+static int64_t interval_slack(int64_t interval)
+{
+    return interval / 10;
+}
+
+/** Check that the inputs that have a sample interval agree on it, to
+ * within interval_slack().
  * Returns the number of errors found.
  */
 static int check_intervals(const struct input *inputs, int n_inputs)
 {
     const struct input *ref = NULL;
+    int64_t diff;
     int ii, fatal, n_errors = 0;
 
     for (ii = 0; ii < n_inputs; ++ii)
@@ -862,7 +883,8 @@ static int check_intervals(const struct input *inputs, int n_inputs)
             ref = &inputs[ii];
             continue;
         }
-        if (inputs[ii].min_dt == ref->min_dt)
+        diff = inputs[ii].min_dt - ref->min_dt;
+        if ((diff < 0 ? -diff : diff) <= interval_slack(ref->min_dt))
             continue;
         fatal = !force;
         n_errors += fatal;
@@ -920,8 +942,8 @@ static int is_an_input(
 }
 
 /** Check that each input with epochs starts no more than \a interval
- * after the latest epoch of the inputs before it.  Returns the number
- * of errors found.
+ * (plus interval_slack()) after the latest epoch of the inputs before
+ * it.  Returns the number of errors found.
  */
 static int check_gaps(const struct input *inputs, int n_inputs, int64_t interval)
 {
@@ -935,7 +957,8 @@ static int check_gaps(const struct input *inputs, int n_inputs, int64_t interval
 
         if (in->n_epochs == 0)
             continue;
-        if (prev && in->first_e7 - prev->last_e7 > interval)
+        if (prev && in->first_e7 - prev->last_e7
+            > interval + interval_slack(interval))
         {
             if (!allow_gaps || verbose)
             {
