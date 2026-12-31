@@ -842,6 +842,8 @@ static int input_cmp(const void *va, const void *vb)
 
     if (aa->first_e7 != bb->first_e7)
         return aa->first_e7 < bb->first_e7 ? -1 : 1;
+    if (aa->first.sec_ps != bb->first.sec_ps)
+        return aa->first.sec_ps < bb->first.sec_ps ? -1 : 1;
     return aa->arg_idx - bb->arg_idx;
 }
 

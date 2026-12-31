@@ -12,6 +12,7 @@
  *  - A gap between pieces is rejected, unless -g is given.
  *  - Differing sample intervals are rejected, unless -f is given.
  *  - Single-epoch inputs are checked for gaps using INTERVAL.
+ *  - RINEX 4.02 inputs are ordered by the full picosecond timestamp.
  *  - Records within one input that share a timestamp (an observation
  *    epoch, a flag-6 record and a flag-4 event) are all kept.
  *  - An output that is an input (directly, or by a symbolic or hard
@@ -180,7 +181,7 @@ int main(void)
     char *whole, *merged, *hdr, *text;
     int res;
 
-    plan(21);
+    plan(22);
     setenv("SOURCE_DATE_EPOCH", "1700000000", 1);
 
     res = run_merge("-o tm_whole.rnx " FIXTURE_V3_PATH);
@@ -260,6 +261,32 @@ int main(void)
     res = run_merge("-g tm_s1.rnx tm_s3.rnx > /dev/null");
     ok(res == 0, "-g allows a gap between single-epoch inputs");
 
+    /* These epochs have the same F11.7 seconds but are 80 ns apart. */
+    {
+        static const char ps_header[] =
+            "     4.02           OBSERVATION DATA    G                   RINEX VERSION / TYPE\n"
+            "G    1 C1C                                                  SYS / # / OBS TYPES\n"
+            "    30.000                                                  INTERVAL\n"
+            "                                                            END OF HEADER\n";
+        static const char early[] =
+            "> 2024 10 01 00 00  0.0000000  0  1                      10000\n"
+            "G05  23629347.915\n";
+        static const char late[] =
+            "> 2024 10 01 00 00  0.0000000  0  1                      90000\n"
+            "G05  23629348.125\n";
+        const char *body;
+
+        write_piece("tm_early.rnx", ps_header, 0, early, NULL);
+        write_piece("tm_late.rnx", ps_header, 0, late, NULL);
+        res = run_merge("-o tm_ps.rnx tm_late.rnx tm_early.rnx");
+        merged = slurp("tm_ps.rnx");
+        body = merged ? strchr(merged, '>') : NULL;
+        ok(res == 0 && body && !strncmp(body, early, strlen(early))
+            && !strcmp(body + strlen(early), late),
+            "out-of-order inputs differing only in picoseconds keep both epochs in order");
+        free(merged);
+    }
+
     /* An observation epoch, a cycle-slip record and a special event,
      * all at the same time, within one input. */
     text = strdup(epochs[0]);
@@ -321,6 +348,9 @@ int main(void)
     remove("tm_s1.rnx");
     remove("tm_s2.rnx");
     remove("tm_s3.rnx");
+    remove("tm_early.rnx");
+    remove("tm_late.rnx");
+    remove("tm_ps.rnx");
     remove("tm_same.rnx");
     remove("tm_same_out.rnx");
     remove("tm_types.rnx");
